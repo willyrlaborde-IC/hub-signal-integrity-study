@@ -1,0 +1,5 @@
+# Pilot cadence from HANDOFF section 5: two list calls, top 100 each.
+# List ids: models:trending, models:newest, datasets:trending, datasets:newest
+# Item ids: models/<namespace>/<name> or datasets/<namespace>/<name>
+models:trending
+models:newest

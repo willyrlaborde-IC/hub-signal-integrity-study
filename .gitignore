@@ -1,0 +1,12 @@
+data/
+.env
+*.json
+*.jsonl
+*.dump.json
+*.raw.json
+__pycache__/
+*.pyc
+.env.*
+*.body
+raw-*/
+STOP-429

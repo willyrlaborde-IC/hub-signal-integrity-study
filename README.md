@@ -1,0 +1,82 @@
+# Hub signal integrity study
+
+This repository is a feasibility study of public Hugging Face Hub popularity counters: likes, downloads and trending score. It measures what those counters can show from metadata snapshots taken from now on.
+
+This study used AI coding agents. HANDOFF.md is the brief they worked from, EVIDENCE.md logs each step, and REVIEW.md logs the checks.
+
+## Scope
+
+The study is forward-only. It reads public list and detail metadata for trending models and new models, and it stores rows in ClickHouse.
+
+Out of scope:
+
+- a detector, and any named anomaly list
+- liker collection, user metadata and follower graphs
+- historical backfill
+
+The one named public case in the report is `Open-OSS/privacy-filter`, cited from a third-party write-up. No other account or repo is named as suspicious.
+
+## Status
+
+Pilot pending. No poller has run. The feasibility decision in [REPORT.md](REPORT.md) is go, with the narrower scope above. A pilot still needs an approved contact address in the User-Agent. That approval is a manual gate. The code checks only that the contact looks like an email address, so a placeholder such as `you@example.com` passes.
+
+[EVIDENCE.md](EVIDENCE.md) is the log behind the report. [REVIEW.md](REVIEW.md) records an independent check and how each finding was closed.
+
+## Requirements
+
+- Python 3.11 or later. The collector and the tests use the standard library only, so there is nothing to install.
+- For the SQL tests, a `clickhouse` binary, and a ClickHouse server for the shell loop below. CI pins 26.11.4.11.
+- For `tools/ci-local.sh`, git and Docker. `gh` only with `POST_STATUS=1`.
+
+## SQL tests
+
+`sql/schema.sql` is the snapshot schema from the report. `sql/queries/` holds the three example queries. `tests/fixture.sql` loads synthetic rows only.
+
+GitHub Actions workflow [`.github/workflows/sql.yml`](.github/workflows/sql.yml) applies the schema, loads the fixture, and runs every query. It runs when those paths change.
+
+Locally, against a ClickHouse server that accepts user `default` and password `ci` on port 9000:
+
+```bash
+clickhouse client --host localhost --user default --password ci --multiquery < sql/schema.sql
+clickhouse client --host localhost --user default --password ci --multiquery < tests/fixture.sql
+for query in sql/queries/*.sql; do
+  clickhouse client --host localhost --user default --password ci --multiquery < "$query"
+done
+```
+
+The workflow uses the same commands. A non-zero ClickHouse exit fails the job. E36 records a local run of these files on ClickHouse 26.12.1.729, a master build. The workflow now pins the 26.11.4.11 release for both the server image and the `clickhouse` binary. It checks the tarball's SHA-256 and fails if either version differs (E40).
+
+Those steps only prove the SQL executes. `tests/test_sql.py` asserts results. Each test starts an empty `clickhouse local`, applies the schema, inserts its own synthetic rows and reads the delta view, the rollup or a query file. The rows cover counters going backwards, missing polls, retried inserts, NULL counters and a repo recreated under the same name. The workflow runs it with the binary it downloads:
+
+```bash
+CLICKHOUSE_BIN=/path/to/clickhouse HUB_SQL_REQUIRED=1 python3 -m unittest tests.test_sql -v
+```
+
+Without `CLICKHOUSE_BIN` or a `clickhouse` on `PATH`, those tests skip. E38 records a local run on ClickHouse 26.12.1.736. E40 records runs on the 26.11.4.11 release.
+
+## Collector tests
+
+`python3 -m unittest discover -s tests` runs the collector and loader tests. `tests/test_poll.py` replaces the socket constructors with a function that fails the test, and it uses a fake HTTP transport. The loader tests run `collector/load_clickhouse.sh` against a fake client and open no socket. No test calls the Hub. E39 and E40 record local runs.
+
+The code uses `typing.assert_never`, so it needs Python 3.11 or later. E43 ran the suite on Python 3.11.18, where it passed, and on 3.10.22, where it failed to import. CI uses Python 3.12. E40 ran on Python 3.13.5.
+
+## Local CI
+
+When GitHub Actions cannot run, `tools/ci-local.sh` runs the jobs of both workflows on a machine with Docker and the same pins: `python:3.12-slim` for the collector job, and for the SQL job the digest-pinned `clickhouse-server` image plus the release tarball checked against `CLICKHOUSE_TGZ_SHA256`. It prints pass or fail and a log path per job, and exits non-zero if a job failed. `POST_STATUS=1` also sets a `local-ci/<job>` commit status through `gh`, when the token allows it. It runs both jobs regardless of the path filters. E42 records a run.
+
+## Running a poll
+
+No live poll has run. These are the steps the code supports.
+
+1. `python3 -m collector.poll --targets collector/targets.example --user-agent-contact you@example.com --dry-run` prints the planned GET requests and calls nothing, so a placeholder address is enough here.
+2. The same command with `--out data/polls` instead of `--dry-run`, and the approved address instead of the placeholder, runs one poll. It writes `data/polls/snapshots-<stamp>.jsonl` and keeps every response, with its status and headers, under `data/polls/raw-<stamp>/`. `data/` is git-ignored.
+3. The raw logs are the call ledger. A run that would take the folder past 24 calls is refused with exit 4. That is the [HANDOFF](HANDOFF.md) section 5 cap. The count is per output folder. A new `--out` folder, or a deleted `raw-*` folder, starts the count again, so keep one folder for the whole pilot.
+4. After an HTTP 429 the poller writes `data/polls/STOP-429` and exits 5. Every later run into the same folder exits 3 until a person reviews and removes that file. A run into another folder does not see it.
+5. A list page shorter than `--limit` prints a warning, and says so when the `Link` header names a next page. The poller does not follow it.
+6. `collector/load_clickhouse.sh data/polls` loads the snapshot files into `hub.snapshots`. It reads `CLICKHOUSE_PASSWORD` from the environment and never puts it on the command line.
+
+The first live poll should be one manual run, checked by hand, because no logged call has sent the 9-key model expand set or `limit=100`. A schedule every 6 hours for 72 hours and a ClickHouse container are not scripted here.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

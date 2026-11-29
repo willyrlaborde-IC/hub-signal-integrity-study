@@ -1,0 +1,448 @@
+# Evidence log
+
+Study: Hub signal integrity (feasibility). Started in session 1 of 2, 26 Nov 2026 (Europe/Paris). Later passes append their own sections below, each with its own date. Times below are UTC as returned by `date -u` and by the servers. 22:07 UTC is 23:07 in Paris, so every entry falls on 26 Nov 2026 local time.
+
+Conventions:
+
+- "API call" means a request to `https://huggingface.co/api/...`. The study budget is 10 calls; this session's cap was 8. Every API call went through `tools/hubcall.sh`, which enforces the cap, an allowlist of list and detail metadata URLs, the User-Agent `hub-signal-integrity-study/0.1 (research; contact pending)`, and a hard stop after any HTTP 429.
+- Documentation reads (huggingface.co/docs, the OpenAPI spec, the content policy, forum threads, GitHub, arXiv, vendor blogs) are logged too, but they are not API calls and do not count toward the budget.
+- Raw responses live in `data/` (git-ignored). This log quotes field shapes, not repo lists. Repo IDs returned by list calls are not recorded here.
+
+---
+
+## E01. Brief and repo state
+
+- Checked: `HANDOFF.md`, `.gitignore`, `git log`, `git config user.name/user.email`.
+- Came back: one commit (`b135cbe`), a local git identity was set, no remote. The login is omitted from this public log. `.gitignore` covered `data/`, `.env`, `*.dump.json`, `*.raw.json`.
+- Concluded: work locally. Added `*.json` to `.gitignore` so no stray JSON dump can be committed.
+
+## E02. Hub API docs page
+
+- Checked: https://huggingface.co/docs/hub/api (via a fetch agent).
+- Came back: the page lists no endpoints. Quote: "We've moved the Hub API Endpoints documentation to our OpenAPI Playground." It also says "All API calls are subject to the HF-wide Rate limits".
+- Concluded: the endpoint reference is the OpenAPI spec (E03). The docs page defines no fields.
+
+## E03. Hub OpenAPI spec
+
+- Checked: `curl -A '<study UA>' https://huggingface.co/.well-known/openapi.json` at 2026-11-26T22:07:04Z. HTTP 200, 1,247,119 bytes, saved to `data/docs/openapi.json`. Parsed locally with `jq`. This is a documentation file, not a repo file.
+- Came back:
+  - `info.title` "Hub API Endpoints", `info.version` "0.0.1". Global `security` is `bearerAuth`.
+  - Dead end: the spec has **no** `GET /api/models`, `GET /api/datasets`, `GET /api/spaces`, and no `/api/{type}/{namespace}/{repo}` detail paths. The only documented repo list is `GET /api/kernels`, whose `sort` says "Sort field (e.g. downloads, likes, lastModified, trendingScore)" and whose `cursor` says "Pagination cursor from Link header".
+  - `GET /api/trending`: `type` enum `all|model|space|dataset` (default `all`), `limit` 1 to 20 (default 10). Response has `recentlyTrending[]` with `repoType` and `repoData` (`id`, `author`, `likes`, `downloads`, `lastModified`, ...).
+  - `GET /api/models/{namespace}/{repo}/likers`, and the same for `datasets`, `spaces`, `kernels`. Summary "List likers". One query parameter, `expand`, an array with enum `["likedAt"]`. No response schema.
+  - `GET /api/users/{username}/overview`: response properties include `_id`, `user`, `fullname`, `avatarUrl`, `isPro`, `type`, `createdAt` (format `date-time`), `numModels`, `numDatasets`, `numSpaces`, `numLikes`, `numFollowers`, `numFollowing`, `orgs[]`, `details`. Required: `_id, avatarUrl, fullname, isPro, user, type, createdAt`.
+  - Also present: `GET /api/users/{username}/likes` ("List user likes", `limit`, `cursor`), `/api/users/{username}/followers`, `/api/users/{username}/following`.
+  - No `security` override on `/api/trending` or `/api/users/{username}/overview`, so the spec alone does not say whether anonymous access is accepted there.
+- Concluded: per-like timestamps (`likedAt`) and account creation dates (`createdAt`) are both part of the documented API. The list endpoints this study needs are undocumented in the spec and had to be verified live (E10 to E16). None of the liker, user, or follower endpoints was called (privacy rule; also outside the allowlist).
+
+## E04. Python client reference and source
+
+- Checked: https://huggingface.co/docs/huggingface_hub/package_reference/hf_api (fetch agent, partial read of a 433k-character page), then the source at `https://raw.githubusercontent.com/huggingface/huggingface_hub/main/src/huggingface_hub/hf_api.py` (HTTP 200; repo HEAD `f1d4917da571203bf14c10bd066f8b76d0948b74` per `git ls-remote`). Grepped locally.
+- Came back (ModelInfo docstring, verbatim):
+  - `downloads`: "Number of downloads of the model over the last 30 days."
+  - `downloads_all_time`: "Cumulated number of downloads of the model since its creation."
+  - `likes`: "Number of likes of the model."
+  - `trending_score` (`int`, optional): "Trending score of the model."
+  - `created_at`: "Date of creation of the repo on the Hub. Note that the lowest value is `2022-03-02T23:29:04.000Z`, corresponding to the date when we began to store creation dates."
+  - DatasetInfo uses the same wording with "dataset". SpaceInfo has `likes`, `trending_score`, `created_at`, and no `downloads`.
+  - `list_models` `sort`: "created_at", "downloads", "last_modified", "likes", "trending_score". `expand` values for models: author, cardData, config, createdAt, disabled, downloads, downloadsAllTime, evalResults, gated, gguf, inference, inferenceProviderMapping, lastModified, library_name, likes, mask_token, model-index, pipeline_tag, private, safetensors, sha, siblings, spaces, tags, transformersInfo, trendingScore, widgetData, resourceGroup. Datasets: author, cardData, citation, createdAt, disabled, description, downloads, downloadsAllTime, gated, lastModified, likes, mainSize, paperswithcode_id, private, siblings, sha, tags, trendingScore, usedStorage, resourceGroup.
+  - `list_repo_likers`: "List all users who liked a given repo on the hugging Face Hub." Calls `/api/{repo_type}s/{repo_id}/likers`. Keeps `user`, `fullname`, `avatarUrl`, `isPro` from each item. `token` is optional ("To disable authentication, pass `False`").
+  - `list_liked_repos`: "This list is public so token is optional."
+  - The `User` dataclass has no creation-date field, although the overview endpoint returns `createdAt` (E03).
+- Concluded: field meanings for `downloads`, `downloadsAllTime`, `likes`, `createdAt` come from the client docstrings, not from Hub docs. `trendingScore` has no definition beyond its name.
+
+## E05. Rate limits
+
+- Checked: https://huggingface.co/docs/hub/rate-limits (fetch agent).
+- Came back: three buckets (Hub APIs, Resolvers, Pages). "All values are defined over 5-minute windows." Anonymous per IP: 500 API, 3,000 Resolvers, 100 Pages, with the note that anonymous and free limits "are subject to change over time depending on platform health". The page dates the table "September '25". Headers follow the IETF draft: `RateLimit: "api|pages|resolvers";r=[remaining];t=[seconds remaining until reset]` and `RateLimit-Policy: "fixed window";"api|pages|resolvers";q=[total];w=[window seconds]`. Over the limit returns 429. The page recommends passing `HF_TOKEN` and using `huggingface_hub`. No crawler or polling guidance.
+- Concluded: anonymous limit is 500 API calls per 5 minutes per IP. E10 to E16 confirmed the header format live.
+
+## E06. Download counting
+
+- Checked: https://huggingface.co/docs/hub/models-download-stats and https://huggingface.co/docs/hub/datasets-download-stats (fetch agent).
+- Came back: models count server-side requests to "query files" (`config.json`, `config.yaml`, `hyperparams.yaml`, `params.json`, `meta.yaml` by default; libraries can override with `countDownloads`). "Every HTTP request to these files, including `GET` and `HEAD`, will be counted as a download." GGUF files are all counted, which "will double count downloads in the case a user performs cloning of a whole repository." No de-duplication is stated for models. Datasets: "we treat all files downloaded by a user (based on their IP address) within a 5-minute window in a given repository as a single dataset download." Neither page states the window shown on repo pages or mentions an all-time count.
+- Concluded: model downloads are request counts with no stated de-duplication; dataset downloads are de-duplicated per IP per 5 minutes. The 30-day window comes only from the client docstring (E04).
+
+## E07. Terms, content policy, code of conduct
+
+- Checked: https://huggingface.co/terms-of-service, https://huggingface.co/content-policy, https://huggingface.co/code-of-conduct (fetch agent; quotes kept short).
+- Came back: the ToS (effective 15 Sep 2022) has no clause on automated access, scraping, crawling, or rate limits, and no separate API terms page. It links a Supplemental Terms PDF that was **not read**. The content policy (effective 10 Apr 2025), section 5, lists "Incentivizing manipulation of Hugging Face Hub metrics (e.g., exchanging rewards for likes)", "Using unauthorized bot APIs or remote management tools", and "Spam (e.g., ... excessive bulk activity ...)". It also says "Trending content is influenced by the number of likes in the past few days." The code of conduct says nothing about metrics or automation.
+- Concluded: nothing read forbids polite anonymous metadata reads. The phrase "unauthorized bot APIs" is undefined; its scope is unknown. The Supplemental Terms are unknown and are a session-2 item for question 13.
+
+## E08. Trending definition
+
+- Checked: docs pages `/docs/hub/index`, `/docs/hub/api`, `/docs/hub/repositories-settings` (fetch agent); forum threads https://discuss.huggingface.co/t/what-factors-determine-the-trending-sort-on-hugging-face-models/126813 and https://discuss.huggingface.co/t/search-trending-models-in-hfapi/65398; web search for an official formula.
+- Came back: no docs page defines `trendingScore`. Thread 126813 (22 Nov 2024) has no staff answer; the only reply says "it's probably not publicized." Thread 65398 (Dec 2023) points to `/api/trending` and gives no formula. The only official statement found is the content-policy sentence in E07.
+- Dead end: https://levelup.gitconnected.com/hugging-faces-top-trending-model-had-17-924-downloads-fifth-place-had-393-062-20a6a7299866 returned HTTP 403 and was not read.
+- Concluded: the formula is undocumented. Unknown beyond "influenced by likes in the past few days".
+
+## E09. Lever: budgeted call script
+
+- Checked: wrote `tools/hubcall.sh`. Ran it on four forbidden URLs before any real call: a `/resolve/` config file, a `/likers` path, a `/tree/` path, and `/api/users/x/overview`.
+- Came back: all four printed `REFUSED: not a list/detail metadata URL` and exited 2. No request was sent.
+- Concluded: the allowlist blocks file, liker, tree, and user URLs.
+
+## E10. API call 1: trending models, default fields
+
+- URL: `https://huggingface.co/api/models?sort=trendingScore&direction=-1&limit=3`
+- Time 2026-11-26T22:07:54Z. HTTP 200. `RateLimit: "api";r=499;t=114`. `RateLimit-Policy: "fixed window";"api";q=500;w=300`. `Link: <...&cursor=...>; rel="next"`.
+- Shape: array of 3 objects with keys `_id, id, likes, trendingScore, private, downloads, tags, pipeline_tag, library_name, createdAt, modelId`. No `lastModified`, no `downloadsAllTime` by default. `trendingScore` values were 1397.5, 1231, 504, so the field is not always an integer. `createdAt` is ISO 8601 with milliseconds and `Z`.
+- The `cursor` is base64 JSON: `{"$or":[{"trendingScore":504,"_id":{"$gt":"..."}},{"trendingScore":{"$lt":504}},{"trendingScore":null}]}`. Pagination is keyset on `(trendingScore, _id)`.
+- Concluded: the list endpoint works anonymously. The client docstring types `trending_score` as `int`, but the live value is fractional.
+
+## E11. API call 2: trending models, expanded
+
+- URL: `https://huggingface.co/api/models?sort=trendingScore&direction=-1&limit=3&expand[]=downloads&expand[]=downloadsAllTime&expand[]=likes&expand[]=trendingScore&expand[]=createdAt&expand[]=lastModified&expand[]=author`
+- Time 22:08:00Z. HTTP 200. `RateLimit: "api";r=499;t=46`. Same policy. `Link` rel=next present.
+- Shape: keys `_id, id, author, lastModified, likes, trendingScore, downloads, downloadsAllTime, createdAt`. With `expand`, the default keys (`tags`, `pipeline_tag`, ...) are dropped and only the requested ones return. All three repos were created 6 to 12 days earlier, and in all three `downloads == downloadsAllTime`.
+- Concluded: `expand` works on the list endpoint and controls the key set exactly. Equality of the two download fields for repos younger than 30 days fits a trailing 30-day `downloads`.
+
+## E12. API call 3: model detail, expanded
+
+- URL: one model detail call, `GET /api/models/{namespace}/{repo}`, with the same expand list as E11 plus `author`. The repo id is omitted from this public log. It was chosen as a long-lived, widely known repo, and it is not a subject of the study.
+- Time 22:08:06Z. HTTP 200. `RateLimit: "api";r=498;t=101`. No `Link`.
+- Shape: keys `_id, author, createdAt, downloads, downloadsAllTime, id, lastModified, likes, trendingScore`. `downloads` 32,586,689; `downloadsAllTime` 987,599,182; `likes` 4,379; `trendingScore` 16; `createdAt` `2022-03-02T23:29:04.000Z`; `lastModified` `2024-02-19T10:57:45.000Z`.
+- Concluded: for an old repo the two download fields diverge, as the docstrings say. `createdAt` equals the documented floor (E04), so for repos older than March 2022 it is not the real creation date.
+
+## E13. API call 4: newest models
+
+- URL: `https://huggingface.co/api/models?sort=createdAt&direction=-1&limit=3&` plus the six expand values from E11 minus `author`.
+- Time 22:08:14Z. HTTP 200. `RateLimit: "api";r=499;t=114`. `Link` rel=next with cursor `{"_id":{"$lt":"..."}}`.
+- Shape: as E11 without `author`. The three newest repos were created 5, 6, and 25 seconds before the call. All counters were 0, and `trendingScore` was 0, not null.
+- Concluded: new repos appear in the `createdAt` sort within seconds. The `createdAt` cursor pages by `_id`.
+
+## E14. API call 5: trending datasets
+
+- URL: `https://huggingface.co/api/datasets?sort=trendingScore&direction=-1&limit=3&` plus the E13 expand values.
+- Time 22:08:14Z. HTTP 200. `RateLimit: "api";r=499;t=28`. `Link` rel=next.
+- Shape: keys `_id, createdAt, downloads, downloadsAllTime, id, lastModified, likes, trendingScore`. A dataset created 20 days earlier had equal download fields. Datasets created 39 days and about 180 days earlier had `downloadsAllTime > downloads`. `trendingScore` 30.5 again shows fractions.
+- Concluded: datasets expose the same counters as models, with the same 30-day versus all-time pattern.
+
+## E15. API call 6: trending Spaces with `downloads` (deliberate probe, HTTP 400)
+
+- URL: `https://huggingface.co/api/spaces?sort=trendingScore&direction=-1&limit=3&expand[]=likes&expand[]=trendingScore&expand[]=createdAt&expand[]=lastModified&expand[]=downloads`
+- Time 22:08:20Z. HTTP 400. `RateLimit: "api";r=499;t=7`. Same policy.
+- Body: `Invalid option: expected one of "author"|"cardData"|"datasets"|"disabled"|"lastModified"|"createdAt"|"likes"|"private"|"region"|"runtime"|"sdk"|"siblings"|"sha"|"subdomain"|"tags"|"trendingScore"|"models"|"resourceGroup"|"visibility"|"xetEnabled" → at expand[4]`.
+- Concluded: Spaces have no `downloads` field. The 400 body is the live list of valid Space expand values. The call cost one unit of budget; it answered the question it tested.
+
+## E16. API call 7: trending Spaces, valid expand
+
+- URL: `https://huggingface.co/api/spaces?sort=trendingScore&direction=-1&limit=3&expand[]=likes&expand[]=trendingScore&expand[]=createdAt&expand[]=lastModified`
+- Time 22:08:27Z. HTTP 200. `RateLimit: "api";r=499;t=87`. `Link` rel=next.
+- Shape: keys `_id, createdAt, id, lastModified, likes, trendingScore`. In one of three Spaces, `createdAt` (2026-09-28) is later than `lastModified` (2026-08-28).
+- Concluded: for Spaces the only popularity counter is `likes`. `createdAt` can be later than `lastModified`; the reason is unknown (a rename, transfer, or duplication are guesses, not checked).
+
+## E17. Rate-limit header behaviour across calls 1 to 7
+
+- Checked: the `RateLimit` header and the `via` / `x-amz-cf-pop` headers saved in `data/calls/*.headers`.
+- Came back: across 33 seconds, `r` was 499, 499, 498, 499, 499, 499, 499 and `t` was 114, 46, 101, 114, 28, 7, 87. A single 300-second fixed window would give `r` falling by one per call and `t` falling with the clock. Responses came through several CloudFront edges (six `IAD55-P8`, one `ZAG51-P2`).
+- Concluded: the remaining-quota header does not behave like one per-IP counter as seen from this machine. Cause unknown. It may be per edge or per backend, or this sandbox's egress IP may vary. A poller must still treat each `r` as authoritative and back off at the lowest value seen.
+
+## E18. API call budget
+
+- Session 1 used 7 API calls (6 HTTP 200, 1 HTTP 400, 0 HTTP 429). The study budget of 10 has 3 calls left for session 2. No file, LFS, resolver, liker, or user endpoint was requested.
+
+## E19. May 2026 typosquat case (HiddenLayer)
+
+- Checked: https://www.hiddenlayer.com/insight/malware-found-in-trending-hugging-face-repository-open-oss-privacy-filter (fetch agent).
+- Came back: published 7 May 2026, updated 8 May 2026. `Open-OSS/privacy-filter` "reached the #1 trending position on Hugging Face with approximately 244K downloads and 667 likes in under 18 hours." Like breakdown by username pattern: "firstname-lastname###: 504", "adjectivenoun####: 153", "Other: 10", "Total: 667". The accounts are called "suspected inauthentic engagement accounts" and follow "predictable, auto-generated naming patterns". Downloads were "almost certainly artificially inflated". HiddenLayer reported to HF's security team, "who confirmed the repository violated their terms of service and have since removed it."
+- Dead end: https://thehackernews.com/2026/05/fake-openai-privacy-filter-repo-hits-1.html returned HTTP 403.
+- Concluded: the handoff's "657 of 667" is 504 + 153, a sum HiddenLayer's table implies but never states. HiddenLayer's attribution rests on username patterns, not on account creation dates or like timestamps. Its download-inflation claim gives no stated measurement.
+
+## E20. October 2026 campaign (Pluto Security)
+
+- Checked: https://pluto.security/blog/hugging-face-malware-campaign-load-mine/ and https://bleepingcomputer.com/news/security/hugging-face-malware-campaign-returns-to-hijack-gpus-for-crypto-mining (fetch agent). Both dated 29 Oct 2026.
+- Came back: Pluto: "We tracked 31 malicious repositories across seven Hugging Face accounts." First wave 12 repos, second wave 19 repos. The body says the second wave is "19 repositories across five accounts"; the intro says "four new accounts". Pluto linked the waves through shared mining-pool login and payout wallet, and through backup files left in a test repo. It did not link them by repo names or model cards. Downloads: 29,818 across the 31 repos and 32,376 including 13 linked repos; "That figure measures downloads, not confirmed infections or unique victims." Neither article mentions likes or trending.
+- Concluded: the reappearance in that case was found through payload and infrastructure, which is not public Hub metadata. Account names are in Pluto's report and are deliberately not repeated here.
+
+## E21. Historical series
+
+- Checked (fetch agent; dataset landing pages only, no `/resolve/`, `/blob/`, `/raw/`, `/tree/`, or parquet URLs opened). Four community archives were opened. Their URLs are omitted from this public log because each URL contains an account name. Also checked:
+  - https://discuss.huggingface.co/t/downloadsalltime-decreasing-day-over-day-for-multiple-public-models-expected-behavior/176918
+  - https://github.com/huggingface/huggingface_hub/issues/4365
+  - https://huggingface.co/docs/hub/main/publisher-analytics
+- Came back:
+  - Daily top-20 archive: daily top 20 per type from `/api/trending?limit=20`. Columns `date, author, id, rank, recent_likes` ("last week"), `likes, month_downloads`. First row 2023-07-29. The viewer's last date is 2025-07-02, while the card says "updated daily". Whether it still updates is unknown.
+  - Bulk metadata dataset: subsets for models, datasets, spaces, and more, with `downloads, downloadsAllTime, likes, trendingScore, createdAt, lastModified`. The viewer shows no snapshot-date column. Whether past snapshots survive in git history is unknown. A search result reports about 1,227 commits.
+  - Weekly 50-model snapshot: weekly, 50 models, columns `snapshot_date, model_id, author, pipeline_tag, downloads, likes, trending_score`. Only 2026-10-11 was visible.
+  - Monthly relational dumps: monthly relational dumps from the Hub API and Git. The README does not say whether likes or downloads are stored per snapshot. Unknown.
+  - Forum 176918 (18 Jun 2026): `downloadsAllTime` fell day over day for several public models. Issue 4365 (16 Jun 2026, closed the same day): maintainer reply "We got indeed a regression in our analytics, leading to incorrect numbers for some repos from June 1st to 7th" and "Recovery process is still ongoing".
+  - Publisher Analytics: "This feature is part of the Team & Enterprise plans." Daily per-repo download CSV (`repoType,repoName,total,timestamp,downloads`), "not deduplicated by user", owner org only. No likes. Request-level logs are an Enterprise Plus add-on.
+- Concluded: there is no official public per-repo history of downloads or likes. Community archives cover at most the top 20 or top 50 repos, and their freshness is unknown. Whether any archive captured `Open-OSS/privacy-filter` in May 2026 is unknown. Checking would mean downloading dataset files, which this session's rules forbid.
+- **Flag (request-level, for 3E).** The Enterprise Plus request logs carry `hashedIp` and `userAgent` per download. Analysis of that kind is request-level traffic analysis and is out of scope for this study. Do not design anything on it.
+
+## E22. Trackers and dashboards (prior art)
+
+- Checked (web search, then fetch agent). Four tracker pages were opened. Their URLs are omitted from this public log because each URL contains an account name. Also checked:
+  - https://www.interconnects.ai/p/how-well-can-we-measure-open-model
+- Came back: one dashboard polls "every few hours", stores snapshots in PostgreSQL, and computes "Download velocity (downloads/day trend, not just total)" and "Star acceleration". One guide is a one-off how-to with no stored history. One scheduled actor runs daily or weekly and flags entries "NEW to the trending list since the previous run". One actor is a stateless snapshot. The Interconnects dashboard aggregates open-model adoption data and says "all the measurements we have on open model adoption are incredibly imprecise". It is paywalled past the opening, so whether it uses HF downloads is unknown.
+- Dead end: no tracker found that flags anomalous growth or inauthentic likes.
+- Concluded: velocity from periodic snapshots already exists. Integrity-oriented measurement was not found.
+
+## E23. Research on fake popularity signals
+
+- Checked (web search, then fetch agent): https://arxiv.org/abs/2412.13459, https://arxiv.org/abs/2505.05897, https://arxiv.org/abs/2603.07919, https://www.tenable.com/blog/how-cyberattackers-inflate-malicious-package-npm-download-counts, https://arxiv.org/abs/2405.13058, https://arxiv.org/abs/2503.15222, https://discuss.huggingface.co/t/spaces-and-models-that-mislead-and-fabricate-performance-numbers-should-be-banned/179766.
+- Came back:
+  - He et al., ICSE 2026 (StarScout): GHArchive July 2019 to Dec 2024; "6.0 million fake stars and 18,617 repositories with fake star campaigns". Two signatures: low-activity accounts and lockstep co-starring found with CopyCatch (n=50 accounts, m=10 repos, 30-day window). "fake stars only have a promotion effect in the short term (i.e., less than two months) and become a liability in the long term."
+  - Swierzy et al., ARES 2025: "many metric categories ... are manipulable with low to moderate effort"; found "a sybil attack comprising more than 70,000 spam packages on npm".
+  - Shen and Sood, arXiv Mar 2026: field experiments buying GitHub stars and inflating PyPI downloads; "no discernible impact on downloads" and "no detectable effect on subsequent downloads".
+  - Tenable, 28 May 2026: npm "download pumping"; each published version "typically receives between 100 and 150 downloads from automated systems"; one campaign reached about 50,000 downloads.
+  - Kadasi et al., ICWSM 2025: users rely on "download counts, likes, or recency"; "model popularity does not necessarily correlate with performance".
+  - Osborne et al., 2024: "over 70% of models have 0 downloads, while 1% account for 99% of downloads". Abstract only.
+  - Forum 179766 (2 Sep 2026): a user alleges a creator "bought or created 100+ accounts" to reach trending. No staff reply. Unverified.
+- Dead end: no paper found that measures fake likes or download inflation on the Hugging Face Hub (one web search; the fetch agent could not search).
+- Dead end: a web search surfaced a Hub discussion with a staff reply about "inauthentic likes". It is not cited, because citing it would name a repo on the strength of a user report, not a third-party write-up. Not read.
+- Concluded: the GitHub fake-star work is the closest methodological prior art, and it relied on event-level data (who starred what, when) that Hub metadata does not give in bulk. HF has published one policy line on metric manipulation and nothing found on its trending algorithm.
+- **Flag (request-level, for 3E).** Detecting download pumping from request patterns, user agents, or IPs is request-level traffic analysis and stays out of scope. Only aggregate counter shapes are in scope.
+
+---
+
+# Session 2, 27 Nov 2026 (Europe/Paris)
+
+Times are UTC. 05:44 UTC is 06:44 in Paris, so every entry below falls on 27 Nov 2026 local time. Same conventions as session 1. This session made one API call (E25), so the study total is 8 of 10.
+
+## E24. Repo state at session 2 start (dead end for the push)
+
+- Checked: `git log`, `git status`, `git remote -v`, `git log origin/main`, `git merge-base main origin/main`, `git diff main origin/main`, `git cat-file -p` on both tips, at 2026-11-27T05:44Z.
+- Came back:
+  - Local `main` is at `bcc26b7` (parent `0cc8be1`). `origin/main` is at `7610184` (parent `89ac60c`). The brief for this session expected the local HEAD to be `7610184`.
+  - `git merge-base` finds no common ancestor. The two histories have the same messages, author and author dates (23:04:26 and 23:15:28 +0100 on 26 Nov 2026), so one is a rewrite of the other.
+  - The trees differ in one file. `HANDOFF.md` section 2 on `origin/main` has one more bullet about the owner's personal motivation for the study. `REPORT.md` and `EVIDENCE.md` are identical.
+  - E01 records the first commit as `b135cbe`. Neither history contains that SHA now.
+  - `git reflog` is empty, so how and when the local rewrite happened is unknown.
+- Concluded at 05:44Z: a commit on local `main` could not fast-forward the `origin/main` seen then. The brief forbids force-pushing and rewriting history, and resetting local `main` onto `origin/main` would discard the local rewrite, whose purpose is unknown. So the session 2 commit goes on local `main`. E31 records what the remote held when I checked again.
+
+## E25. API call 8: detail of the removed May 2026 repo
+
+- Why: question 9 asks whether "repos that later disappear" can serve as ground truth. That depends on what the API returns for a repo Hugging Face removed. The only removal confirmed in a cited report is `Open-OSS/privacy-filter` ([HiddenLayer](https://www.hiddenlayer.com/insight/malware-found-in-trending-hugging-face-repository-open-oss-privacy-filter), E19). REPORT A5 said this was not checked in session 1.
+- URL: `https://huggingface.co/api/models/Open-OSS/privacy-filter`, through `SESSION_BUDGET=8 tools/hubcall.sh`.
+- Time 2026-11-27T05:46:23Z. HTTP 401. Body `{"error":"Invalid username or password."}`. Header `x-error-message: Invalid username or password.` `RateLimit: "api";r=499;t=259`. Same policy as E10. Edge `IAD55-P8`.
+- Not tested, to save budget: what the same endpoint returns anonymously for a private repo, for a name that never existed, or for a renamed repo.
+- Concluded: the API no longer serves the repo anonymously. It answers with an authentication error, not 404 or 410, so the response does not say the repo was removed. That the same 401 comes back for private or never-existing repos is a guess, not checked. If it holds, "disappeared" cannot be told apart from "made private" or "deleted by its owner" with anonymous calls. Budget left: 2 calls.
+
+## E26. Supplemental Terms
+
+- Checked:
+  - https://huggingface.co/terms-of-service, through a fetch agent, to find the link. It points to `https://cdn-media.huggingface.co/landing/assets/Supplemental+Terms.pdf`. The agent got the PDF (HTTP 200) but could not read its compressed text. I extracted it locally with `pdftotext`. SHA-256 `4b3b636f...0834df`.
+  - The PDF's link annotations, read with a short Python regex over the file, name four sibling PDFs: Hub Premium Features, Enterprise Hub, Enterprise Plus and Inference Services.
+  - `curl -A '<study UA>'` on the Hub Premium Features PDF (HTTP 200, 81,544 bytes) and the Enterprise Hub PDF (HTTP 200, 154,887 bytes). Both are public CDN documents, not repo files and not API calls. Extracted with `pdftotext`. Grepped case-insensitively for `bot|scrap|crawl|automat|rate.?limit|api|data min|metric|like|download|trending|manipul`.
+  - https://huggingface.co/privacy, through the fetch agent.
+- Came back:
+  - The Supplemental Terms PDF is a one-page preamble, "Effective Date: April 28, 2025". It says these terms "shall prevail" over the terms of service in a conflict. It holds no substantive clause. It only links the four service-specific documents.
+  - Hub Premium Features is effective November 14, 2026 (398 words). Enterprise Hub is effective April 28, 2025 (1,765 words). The grep found no clause on bots, scraping, crawling, automated access, APIs, rate limits, data mining, metrics, likes, downloads or trending. The only hits were "automatic" renewal and "automatically renewed", which are about billing.
+  - Enterprise Plus and Inference Services were not read. They govern paid services this study does not use.
+  - Privacy policy, effective March 28, 2023, per the agent: "If you decide to share your information or content publicly, and if you decide to include Personal Information, you understand that anyone may view this information." The agent found no clause saying usernames or likes are public.
+  - The phrase "unauthorized bot APIs" appears in none of the documents read.
+- Concluded: none of the terms read limits anonymous, read-only metadata calls. The scope of the content policy's "unauthorized bot APIs" (E07) is still undefined, so whether it could cover a poller is unknown. The two unread supplemental documents are unknown.
+
+## E27. Volume estimate (an estimate from sample payload size and planned cadence, not a pilot measurement)
+
+- Ran: `python3 -I tools/estimate_volume.py data/calls` at 2026-11-27T05:45Z. The script was already in the working tree, uncommitted. I read it in full first. It reads the session 1 sample bodies and headers (calls 01 to 07) and prints arithmetic only, with no repo IDs.
+- Inputs it measured from the samples:
+  - model object with 7 expand keys including `author`: 262, 251 and 240 bytes, mean 251 (n=3, E11);
+  - `pipeline_tag` and `library_name` from the default call: a mean of 58 bytes more per object (n=3, E10);
+  - planned model object: 251 + 58 = 309 bytes;
+  - dataset object with 6 keys: mean 229 bytes (n=3, E14). Space object with 4 keys: mean 176 bytes (n=3, E16);
+  - saved response headers: 9,282 bytes over 7 files, so 1,326 bytes per call;
+  - repo id length: mean 26.8 characters (n=12). Every `_id` sampled is 24 characters, which fits `FixedString(24)`.
+- Uncompressed row width for the schema in REPORT question 10: 92 bytes of fixed-width columns + 28 bytes of `repo_id` (26.8 + a 1-byte length prefix) = 120 bytes. The fixed part is 1 + 4 + 24 + 4 + 9 + 9 + 8 + 8 + 9 + 3 + 1 + 12, with each `Nullable` adding 1 byte and each of the three `LowCardinality` columns counted as a 4-byte index.
+- Assumptions, none verified: 100 objects per page, as in the example URL in HANDOFF section 3. Section 5 names the two lists and has no URL. Session 1 only used `limit=3`, and the maximum page size is untested. Trending pagination reaches rank 1,000 through the `Link` cursor (the cursor exists, E10, but paging depth was not tested); a month is 30 days; every model object carries `author`, `pipeline_tag` and `library_name`; repos in both lists are counted twice, so row counts are upper bounds.
+- Pilot cadence, HANDOFF section 5 (every 6 hours, top 100 trending models + newest 100 models):
+  - calls: 2 per poll × 4 polls = 8 per day; × 30 = 240 per month;
+  - rows: 200 × 4 = 800 per day; × 30 = 24,000 per month;
+  - raw JSON and headers: (200 × 309 + 2 × 1,326) = 64,452 bytes per poll, × 4 = 0.26 MB per day, × 30 = 7.7 MB per month;
+  - uncompressed rows: 800 × 120 = 96,000 bytes, about 0.10 MB per day; × 30 = 2.9 MB per month;
+  - quota: 2 calls out of 500 per 5-minute window = 0.4%.
+- Denser cadence (hourly; top 1,000 trending models + newest 100 models + top 100 trending datasets + top 100 trending Spaces):
+  - calls: (10 + 1 + 1 + 1) = 13 per poll × 24 = 312 per day; × 30 = 9,360 per month;
+  - rows: 1,300 × 24 = 31,200 per day; × 30 = 936,000 per month;
+  - raw JSON and headers: (1,100 × 309 + 100 × 229 + 100 × 176 + 13 × 1,326) = 397,638 bytes per poll, × 24 = 9.55 MB per day, × 30 = 286.6 MB per month;
+  - uncompressed rows: 31,200 × 120 = 3.74 MB per day; × 30 = 112.1 MB per month;
+  - Correction, E35: the products of these inputs are 9.54 MB per day and 286.3 MB per month of raw JSON, and, at the rounded width of 120 bytes, 112.3 MB per month of rows. 112.1 MB matches the unrounded width of 119.8 bytes. The 286.6 MB figure does not match 397,638 × 24 × 30.
+  - quota: 13 out of 500 = 2.6% if one poll's calls land in one window.
+- Fix: the script averaged every `*.headers` file in `data/calls/`. After call 8 (E25) that glob would also pick up the 401 response, so a rerun would print a different header mean. I limited it to calls 01 to 07. The figures above came from the run before call 8 and do not change.
+- Checked by hand: I recomputed the per-poll bytes, calls, rows and row width above from the printed inputs. They match the script's output. I found no arithmetic error in those per-poll products, so the script is committed unchanged. E35 later found that the denser monthly products printed in this entry do not match those inputs.
+- Cadence arithmetic used for signal S4 and question 11: the May 2026 repo reached #1 trending in under 18 hours (E19). 18 h / 6 h = 3 polls at the pilot cadence; 18 h / 1 h = 18 polls at the denser cadence. These are upper bounds on the snapshots that fall inside such a rise.
+- Limits of the estimate. Each per-type size rests on 3 objects. The spread for the main model sample is 240 to 262 bytes. ClickHouse's compressed size on disk is unknown, because no ClickHouse ran (E28). Whether 100 newest models per poll covers all new models is unknown. In E13 the three newest repos were created within 25 seconds of each other, which suggests it does not, but that is one sample.
+- Concluded: under both cadences the data is small. These are estimates. The pilot would replace them with measured figures.
+
+## E28. ClickHouse availability (dead end for validating SQL)
+
+- Checked: `which clickhouse clickhouse-local` at 2026-11-27T05:45Z. Neither is installed. The brief forbids starting a ClickHouse container this session.
+- Concluded: the schema and queries in REPORT questions 10 and 12 were written against the ClickHouse documentation as I know it. They were not executed, so they are unvalidated. The first pilot step is to run them.
+
+## E29. Ground truth inventory (no new sources)
+
+- Checked: E19, E20, E23 and E25 again, for labels that could evaluate a signal.
+- Came back:
+  - One repo has a public, third-party label for metric manipulation: `Open-OSS/privacy-filter`, from [HiddenLayer](https://www.hiddenlayer.com/insight/malware-found-in-trending-hugging-face-repository-open-oss-privacy-filter). The label for its likes rests on username patterns, and the label for its downloads gives no measurement (E19).
+  - Pluto's 31 repos are labelled as malware, not as metric manipulation. Pluto does not mention likes or trending (E20).
+  - The forum allegation in E23 is unverified and names nobody in a third-party report.
+  - Hugging Face publishes no list of removals or enforcement actions that was found (E23).
+  - The removed repo answers with HTTP 401 (E25).
+- Concluded: one positive label exists for metric manipulation, and it predates any snapshot this study could take (A5). No verified negatives exist. Precision and recall cannot be measured from public data.
+
+## E30. Skill selection (process note)
+
+- Checked: the pstack skills directory for this environment (`architect`, `arena`, `figure-it-out`, `how`, `interrogate`, `swarm`, `technical-writing`, `unslop`, the `principle-*` leaves and others).
+- Chose: the Investigation playbook in `poteto-mode`, since the deliverable is a cited answer and not code. `principle-explain-the-number` for question 11. `unslop` for the prose. No skill fits schema drafting without a running database, so I did that directly. I skipped prototype and swarm skills, because the brief forbids a pilot and a ClickHouse container.
+
+## E31. Remote state before the session 2 push
+
+- Checked at 2026-11-27T05:51Z: `git fetch origin`, `git rev-parse origin/main`, `git ls-remote origin`, `git push --dry-run origin main`, `git reflog show --date=iso refs/remotes/origin/main`.
+- Came back:
+  - `git ls-remote` shows the remote `main` at `bcc26b7`, the same as local `main`. `git push --dry-run` printed "Everything up-to-date".
+  - The remote-tracking reflog has two entries. At 06:44:05 +0100 it says "fetch origin: forced-update" to `7610184`. At 06:44:29 +0100 it says "update by push" to `bcc26b7`.
+  - This session ran no push and no fetch before 05:51Z. Its git commands at 06:44 were read-only (`status`, `log`, `diff`, `merge-base`, `cat-file`, `config`).
+- Concluded: another process, not this session, fetched from this clone and then pushed `bcc26b7` over `7610184` at 06:44:29 Paris time. That push replaced the remote history, so it was a force-push. Who ran it is unknown. `7610184` survives locally as an object. The divergence in E24 is gone. The session 2 commit, whose parent is `bcc26b7`, is a fast-forward of the remote as it stands now, so it is pushed with a plain `git push origin main`. The maintainer should confirm the 06:44 force-push was intended, since it dropped the extra HANDOFF bullet from the remote.
+
+## E32. ClickHouse SQL validation in CI prep (2026-11-27)
+
+- Checked: extracted question 10 schema and question 12 queries into `sql/schema.sql` and `sql/queries/*.sql`. Loaded a synthetic fixture in `tests/fixture.sql` (fake `synthetic-org/model-####` ids only). Ran them against ClickHouse 26.12.1 via the official standalone binary on this agent, then wired `.github/workflows/sql.yml` with a `clickhouse/clickhouse-server` service container.
+- Came back: `sql/schema.sql`, `tests/fixture.sql`, query 12b, and query 12c executed with no error. Query 12a failed on first run.
+- Failure: query 12a (`sql/queries/12a_growth_anomalies.sql`). ClickHouse error code 47 (`UNKNOWN_IDENTIFIER`). Message: `JOIN ... USING (day, repo_type, pipeline_tag, age_bucket) using identifier 'day' cannot be resolved from right table expression` in the `mad` CTE and the final joins.
+- Fix: replaced `INNER JOIN ... USING (...)` with explicit `ON` equality on `day`, `repo_type`, `pipeline_tag`, and `age_bucket` in the `mad` CTE and in the final `peers` and `mad` joins. Updated the matching block in `REPORT.md` question 12a. Re-ran 12a successfully.
+- Concluded: E28 is no longer a dead end for syntax checks. CI can run schema, fixture, and all three queries on each change. Pilot measurements still need a live poller.
+- Correction, 27 Nov 2026 (E40): this entry has a date and no time. The binary was a master build from `builds.clickhouse.com/master`, not an official release, and its full version was not recorded. E36 records the same `JOIN ... USING` failure and fix.
+
+## E33. ClickHouse CI service credentials (2026-11-27)
+
+- Checked: first GitHub Actions run on PR #1. The `clickhouse/clickhouse-server:latest` service became healthy, but `curl http://localhost:8123` never succeeded within 60 seconds.
+- Came back: container log line from the entrypoint: `neither CLICKHOUSE_USER nor CLICKHOUSE_PASSWORD is set, disabling network access for user 'default'`. The in-container health check still passed; HTTP from the runner did not.
+- Fix: set `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` on the service container. Use the same password on `clickhouse client`, on the health command, and on the readiness `curl` with basic auth.
+- Concluded: not a SQL change. Workflow-only.
+---
+
+# Public-release pass, 27 Nov 2026
+
+Times below are UTC. No request was sent to `https://huggingface.co/api/`. E25 left 2 API calls. They are still unused.
+
+## E34. Forum thread on download-counter refresh (documentation read, not an API call)
+
+- Checked: https://discuss.huggingface.co/t/how-often-are-model-download-statistics-updated/179988 at 2026-11-27T13:57Z. This is a forum page, not a `/api/` call, so it does not spend the study budget.
+- Came back: the thread asks how often the "Downloads last month" counter is updated. There is one reply, dated 7 Sep. The fetched text does not label the author as staff. The author's name is omitted from this public log. The reply says, in substance, that Hugging Face does not publish a fixed update schedule or timezone for that counter, that it is a rolling 30-day count, and that new downloads can appear after a delay.
+- Concluded: no source read for this study states the refresh interval. The reply is not an official schedule. Section A2's earlier "got no staff answer" was stronger than this fetch supports. The report now says the fetched text does not label the author as staff.
+
+## E35. Monthly volume products recomputed from E27's inputs
+
+- Checked: the denser-cadence inputs printed in E27, with Python integer arithmetic, on 27 Nov 2026. No sample payload was re-read. `data/` was not on disk.
+- Came back:
+  - 1,100 × 309 + 100 × 229 + 100 × 176 + 13 × 1,326 = 397,638 bytes per poll.
+  - 397,638 × 24 = 9,543,312 bytes per day = 9.543312 MB, which is 9.54 MB to two decimals. × 30 = 286.29936 MB, which is 286.3 MB to one decimal.
+  - Unrounded row width: 92 + 26.8 + 1 = 119.8 bytes. 31,200 × 119.8 × 30 / 1,000,000 = 112.1328 MB, which prints as 112.1 MB.
+  - Rounded width of 120 bytes: 31,200 × 120 × 30 / 1,000,000 = 112.32 MB, which is 112.3 MB to one decimal. The same product per day is 3.744 MB, which prints as 3.74 MB.
+- Concluded: REPORT question 11 now prints 9.54 MB per day, 286.3 MB per month, and 112.3 MB per month, and it says 120 is the rounded width. E27's 9.55, 286.6 and 112.1 stay in that entry as what was printed at the time.
+
+## E36. Local execution of the study SQL (not an API call)
+
+- Checked: ClickHouse local binary, `SELECT version()` returned `26.12.1.729`. Then two runs, schema plus `tests/fixture.sql` plus a query, with a fresh data directory each time.
+- Came back:
+  - The question 12a text that used `JOIN ... USING (day, repo_type, pipeline_tag, age_bucket)` exited 47. Code 47 is `UNKNOWN_IDENTIFIER`. The message says the identifier `day` cannot be resolved from the right table expression.
+  - `sql/queries/12a_growth_anomalies.sql` uses explicit `ON` instead. With the twelve synthetic models sharing one `created_at`, so they fall in one age bucket, the schema, the fixture and the three query files exited 0. stderr was empty. Query 12a returned 12 rows, query 12b returned 1 row, and query 12c returned 1 row. Repo ids from that output are not copied here.
+- Not checked: whether `toNullable` yields NULL on the first poll, whether `argMaxMerge(likes_last) - argMinMerge(likes_first)` equals the day's like change, and whether a deduplication token or `ReplacingMergeTree` makes a retried insert idempotent.
+- Concluded: the statements in `sql/` execute on this ClickHouse version. The three behaviours above remain unchecked. This is not a pilot measurement.
+
+## E37. What this pass did not call
+
+- Checked: the study ledger convention in the preamble, and E25's remaining budget.
+- Came back: this pass made 0 calls to `https://huggingface.co/api/`. Budget left: 2. No employer is named in REPORT.md, EVIDENCE.md or HANDOFF.md.
+- Concluded: third-party archive and tracker account names were removed from REPORT.md and EVIDENCE.md in this pass. The cited public case `Open-OSS/privacy-filter` stays. Official Hub documentation links and the official client issue stay, because they are the cited sources for field definitions and the June 2026 regression. The local git login was removed from E01 and from HANDOFF.md.
+- Correction, 27 Nov 2026 (E40): the names were removed from the current files only. Earlier commits reachable from `main`, and from a pushed feature branch, still contain them. Removing them needs a history rewrite and a force-push, which is the owner's decision.
+
+---
+
+# Hostile review pass, 27 Nov 2026
+
+Times below are UTC. No request was sent to `https://huggingface.co/` or `https://huggingface.co/api/`. E25 left 2 API calls. They are still unused.
+
+## E38. Study SQL on adversarial synthetic rows (not an API call)
+
+- Checked: the `clickhouse` binary from `https://builds.clickhouse.com/master/amd64/clickhouse`, the same URL `sql.yml` uses. `SELECT version()` returned `26.12.1.736`. That is a later master build than E36's `26.12.1.729`. Every run used `clickhouse local` with a fresh `--path`. First a probe on the `origin/main` schema, then `tests/test_sql.py` on the branch schema at 2026-11-27T15:12Z. All rows are synthetic.
+- Came back on the `origin/main` schema and queries:
+  - `d_likes` and `d_downloads_all_time` are `Nullable(Int64)`. The first poll gave NULL for both. Likes 10 then 7 gave -3. `downloads_all_time` 500 then 480 gave -20.
+  - Same `repo_id`, new `hub_oid`, likes 7 then 0: the view gave `d_likes` -7 and `d_downloads_all_time` -480 across the two `_id` values.
+  - The same `VALUES` block inserted twice: `hub.snapshots` held both copies, and `countMerge(polls)` doubled.
+  - With `non_replicated_deduplication_window` on `hub.snapshots` only, the table kept one copy and `hub.daily` still counted both. With the setting on both tables, both kept one copy.
+  - Query 12b on `tests/fixture.sql` returned `repos` 24 for 12 synthetic repos polled twice.
+  - Query 12a split a repo whose deltas crossed the 48-hour age edge within one day into two rows. The new test for this fails on the `origin/main` query.
+- Came back on the branch (14 tests in `tests/test_sql.py`, all passed):
+  - A recreated repo starts a new series with NULL deltas.
+  - A retried insert lands once in both tables. A new poll with the same counters at a new `polled_at` is kept.
+  - A missing poll gives one delta of 43,200 seconds. A NULL `downloads_all_time` makes that delta NULL for its own poll and the next one, and leaves `d_likes` alone.
+  - `argMaxMerge(likes_last) - argMinMerge(likes_first)` is the change from the day's first poll to its last. It left out 6 likes between the previous day's last poll and the day's first poll. A day with one poll read 0.
+  - 12a gives one row per repo per day, a rate of 36 likes over 18 hours as 2.0 across a missing poll, the same output with a duplicate poll, and a like drop as a negative rate.
+  - 12b counts 3 repos polled 4 times as 3, so the group is suppressed. With NULL `downloads` on the last poll, the likes-per-download quantiles print as null in JSON, not as a stale value from an earlier poll.
+  - Schema, `tests/fixture.sql` and each query file exited with empty stderr. 12a returned 12 rows, 12b 1 row with `repos` 12, and 12c 1 row.
+- Concluded: the three behaviours E36 left unchecked are now checked on synthetic rows. Two were wrong (retries, the rollup's reading as a daily change). Three bugs were fixed: the delta series key, the 12a age bucket, and the 12b row count. This is not a pilot measurement.
+
+## E39. Collector edge cases with a fake transport (not an API call)
+
+- Checked: `python3 -m unittest discover -s tests` at 2026-11-27T15:12Z, Python 3. `tests/test_poll.py` replaces `socket.socket` and `socket.create_connection` with a function that fails the test. The new tests pass a fake opener to the real `http_get`.
+- Came back: 57 tests ran, 43 passed and 14 skipped. The 14 skipped are `tests/test_sql.py`, which needs `CLICKHOUSE_BIN`. On the `origin/main` collector, three of the new tests failed. `user_agent_for` built a User-Agent from an empty or non-email contact, because only `main` checked it. A body over 2 MiB and a truncated read escaped `run` as exceptions instead of exit code 1.
+- Concluded: both are fixed. The 429 path makes no second request, and it sleeps Retry-After, else the `RateLimit` reset, else 300 seconds, capped at 300. Dry run makes no request and creates no folder. A null `trendingScore` fails the whole poll and writes nothing. E10's cursor has a `trendingScore: null` branch, so a null may occur in a list. That is an inference, not observed.
+
+---
+
+# Fix pass after the second hostile review, 27 Nov 2026
+
+Times below are UTC from `date -u`. No request was sent to `https://huggingface.co/` or `https://huggingface.co/api/`. E25 left 2 API calls. They are still unused. Network calls went to GitHub (`gh`, the release API) and to the Docker Hub tag API only.
+
+## E40. Fixes for the review findings, local runs (not an API call)
+
+- Checked: Python 3.13.5. ClickHouse `clickhouse local` 26.11.4.11 from `clickhouse-common-static-26.11.4.11-amd64.tgz`, the release tarball. Its SHA-256 is `ea67a823680dcb8d23e39dd05a4357a92c1485de1c5b0210ee97066afb0ed3fc`, the digest GitHub lists for that release asset. The Docker Hub tag `clickhouse/clickhouse-server:26.11.4.11` has index digest `sha256:630693b4a8bce41954fe497ed371918aefe99434139d2da5786276459722fbb6`. Each code fix landed after a test that failed on the code before it.
+- Came back, test counts:
+  - Before, at 18:15Z on `d57a059`: `python3 -B -m unittest discover -s tests` ran 57 tests, OK, 14 skipped. With `CLICKHOUSE_BIN` set to 26.11.4.11 and `HUB_SQL_REQUIRED=1`: 57 ran, OK, none skipped.
+  - After, at 18:29Z: 68 ran, OK, 19 skipped. With the binary: 68 ran, OK, none skipped.
+- Came back, failing before the fix:
+  - 12a with 11 peers at one rate and one repo at 50 likes/h: MAD 0, and the first row was a flat peer, not the burst. After the fix the burst is first with a finite score, and the flat peers score 0. When every peer is equal the score stays NULL.
+  - The CI fixture also has MAD 0 in 12a. After the fix its first row has `robust_z` 8.94.
+  - A rename with the same `hub_oid` gave NULL `d_likes` on the new name. After the fix it gives the 5-like delta.
+  - A NULL trending score inserted into `hub.snapshots` read back as 0, in the table and in `hub.daily`. After the schema change it reads back as NULL.
+  - 12c on rows polled in 2020 returned 0 rows, because it read `now()`. After the fix it returns the one pair.
+  - Seven collector tests failed on the old poller. No `raw-<stamp>/index.jsonl` existed in three of them. A null `trendingScore` exited 1. A page of 1 item for `limit=100` printed no warning. A second run after a 429 fetched again. Fifty item targets dry-ran with no refusal.
+  - The loader test saw `--password` and the value on the fake client's argv.
+  - The body limit message said 2 MiB for a 2,000,000-byte limit.
+- Came back, password probe: a local ClickHouse 26.11.4.11 server with no password on user `default`. The client with no `CLICKHOUSE_PASSWORD` printed `26.11.4.11`. With `CLICKHOUSE_PASSWORD=wrong-probe` in the environment it failed with code 516, `AUTHENTICATION_FAILED`. So the client reads the variable, and the loader no longer passes `--password`.
+- Came back, CI step: the new install step run locally, with `curl` swapped for a copy of the same tarball, printed `OK` from `sha256sum -c` and version `26.11.4.11`. Both workflow files parse as YAML.
+- Not checked: whether the Hub accepts the 9-key model expand set or returns 100 items for `limit=100`. Whether a renamed repo keeps its `_id`. Whether the code runs on Python 3.11 or 3.12 locally. The "gone covers most of the newest list" part of 12c, which needs live turnover.
+- Concluded: R2, R3, R5, R7, R12, R13, R15 and R17 are fixed in code with regression tests. R6 is partly fixed. The claims in R8, R10, R11, R14, R16, R18, R19 and R20 are corrected in the text. R1 and R21 need a history rewrite and stay open.
+
+## E41. CI runs for this pass
+
+- Checked: `gh run list` and `gh run view` for the branch, and one control run.
+- Came back:
+  - The last CI runs that executed are on `d57a059`, from 15:14Z. "ClickHouse SQL" run 46023099698 succeeded. Its server printed `26.11.4.11` and its `clickhouse local` printed `26.12.1.736`, and `tests.test_sql` ran 14 tests, OK. "Collector tests" run 46023099852 ran 57 tests, OK, 14 skipped.
+  - On `f1a7014`, the first head of this pass, both workflows failed in about 2 seconds: runs 46049464644, 46049464686, 46049470990 and 46049471034. Each job had no runner name and no steps, and no log was available. A rerun of 46049470990 failed the same way.
+  - Control: `collector.yml` dispatched on `main`, whose files this pass did not change, as run 46049719524. It failed the same way, with no runner and no steps.
+  - The token in this session cannot read check-run output or Actions billing (HTTP 403).
+- Concluded: the jobs did not start, on this branch or on `main`. So the cause is outside the workflow files, at the account or repository level. A spending limit or minutes quota for a private repo is a guess, not checked. No CI run has executed the pinned workflows yet. The local runs in E40 are the evidence for this pass.
+
+## E42. Local run of both workflows while GitHub Actions jobs do not start (not an API call)
+
+- Checked, at 22:53Z on 27 Nov 2026, on `a388af3`, from a clean worktree with `tools/ci-local.sh` copied in: `tools/ci-local.sh`. The script repeats each workflow's steps on the project box with Docker.
+- Came back:
+  - `test` (collector.yml) in `python:3.12-slim`, Python 3.12.16: `python3 -B -m unittest discover -s tests -v` ran 68 tests, OK, 19 skipped. `bash -n collector/load_clickhouse.sh` exited 0.
+  - `sql` (sql.yml): service container from `clickhouse/clickhouse-server:26.11.4.11@sha256:630693b4...`. The release tarball passed `sha256sum -c` against `CLICKHOUSE_TGZ_SHA256`. Server and `clickhouse local` both printed `26.11.4.11`. Schema, fixture and the three queries exited 0. `tests.test_sql` with `HUB_SQL_REQUIRED=1` in `python:3.12-slim` ran 19 tests, OK.
+- Differences from a runner: Docker on the project box, not an Ubuntu runner VM. The test steps run in `python:3.12-slim` rather than on the runner's Python. The service ports are not published; the client reaches the server on its bridge address. The path filters are not applied.
+- Not done: the GitHub token of this session gets HTTP 403 on creating a commit status, so no `local-ci/*` status was set.
+- Concluded: both jobs pass locally on `a388af3`. This is not a GitHub Actions run; E41 still holds for Actions.
+
+## E43. Clean clone and the Python 3.11 floor (not an API call)
+
+- Checked, on 29 Nov 2026, on `218335b`, in a fresh `git clone` of `origin` with `cursor/hostile-review-tests` checked out: the README steps run as written, then the collector suite in two official Python images, each run as `docker run --rm --user <uid>:<gid> -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/w" -w /w python:<v>-slim python3 -B -m unittest discover -s tests`.
+- Came back:
+  - Host Python 3.13.5, no `clickhouse` on `PATH`: `python3 -m unittest discover -s tests` ran 68 tests, OK, 19 skipped. `HUB_SQL_REQUIRED=1 python3 -m unittest tests.test_sql` ran 19 tests, 19 failures, as expected with no ClickHouse binary.
+  - The README dry run with `--user-agent-contact you@example.com` printed the two planned GET URLs and exited 0. With the literal text `<approved address>` the shell reads `<` as a redirect, so the step does not run as pasted.
+  - `python:3.11-slim` (`sha256:70328419...`), Python 3.11.18, at 08:02:52Z: 68 tests, OK, 19 skipped.
+  - `python:3.10-slim` (`sha256:6ff50646...`), Python 3.10.22, at 08:02:55Z: `tests.test_poll` and `tests.test_load_clickhouse` failed to import, "cannot import name 'assert_never' from 'typing'". 21 tests ran, 2 errors, 19 skipped.
+  - With `--out polls`, a fresh `raw-<stamp>/NNN.body` and `STOP-429` showed as untracked and committable. Only `data/` and `*.jsonl` were ignored.
+- Concluded: the collector runs on Python 3.11 and not on 3.10, so the README floor holds for the test suite. This is the test suite, not a live poll. `.gitignore` now covers `*.body`, `raw-*/` and `STOP-429` wherever `--out` points.
+
+## E44. Local run of both workflows on the readiness fixes (not an API call)
+
+- Checked, from 08:05:52Z to 08:06:07Z on 29 Nov 2026, on `b704f77`, in this repository with a clean tree: `CI_LOCAL_CACHE=<cache dir> tools/ci-local.sh`.
+- Came back:
+  - `test` (collector.yml) in `python:3.12-slim`, Python 3.12.16: 69 tests, OK, 19 skipped. `bash -n collector/load_clickhouse.sh` exited 0.
+  - `sql` (sql.yml): service image `clickhouse/clickhouse-server:26.11.4.11@sha256:630693b4...`. The tarball passed `sha256sum -c`. Server and `clickhouse local` both printed `26.11.4.11`. Schema, fixture and the three queries ran. `tests.test_sql` with `HUB_SQL_REQUIRED=1` ran 19 tests, OK.
+  - The script exited 0.
+- Concluded: both jobs pass locally on `b704f77`. The commit that adds this entry changes only `EVIDENCE.md`, which no test or workflow reads. This is not a GitHub Actions run; E41 still holds for Actions.

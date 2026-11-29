@@ -1,0 +1,94 @@
+name: ClickHouse SQL
+
+on:
+  push:
+    paths:
+      - 'sql/**'
+      - 'tests/**'
+      - 'collector/**'
+      - '.github/workflows/sql.yml'
+  pull_request:
+    paths:
+      - 'sql/**'
+      - 'tests/**'
+      - 'collector/**'
+      - '.github/workflows/sql.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CLICKHOUSE_VERSION: 26.11.4.11
+  CLICKHOUSE_TGZ_SHA256: ea67a823680dcb8d23e39dd05a4357a92c1485de1c5b0210ee97066afb0ed3fc
+
+jobs:
+  sql:
+    runs-on: ubuntu-latest
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.11.4.11@sha256:630693b4a8bce41954fe497ed371918aefe99434139d2da5786276459722fbb6
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ci
+        ports:
+          - 8123:8123
+          - 9000:9000
+        options: >-
+          --health-cmd "clickhouse-client --password ci --query 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Wait for ClickHouse
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf -u 'default:ci' 'http://localhost:8123/?query=SELECT%201' >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'ClickHouse did not become ready'
+          exit 1
+
+      - name: Install ClickHouse release binary
+        run: |
+          set -euo pipefail
+          tgz="clickhouse-common-static-${CLICKHOUSE_VERSION}-amd64.tgz"
+          curl -fsSL "https://github.com/ClickHouse/ClickHouse/releases/download/v${CLICKHOUSE_VERSION}-stable/${tgz}" -o "${tgz}"
+          echo "${CLICKHOUSE_TGZ_SHA256}  ${tgz}" | sha256sum -c -
+          tar -xzf "${tgz}" "clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse"
+          mv "clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse" ./clickhouse
+
+      - name: Check ClickHouse versions
+        run: |
+          set -euo pipefail
+          server=$(./clickhouse client --host localhost --user default --password ci --query 'SELECT version()')
+          local_version=$(./clickhouse local --query 'SELECT version()')
+          echo "server ${server}, local ${local_version}"
+          test "${server}" = "${CLICKHOUSE_VERSION}"
+          test "${local_version}" = "${CLICKHOUSE_VERSION}"
+
+      - name: Apply schema
+        run: ./clickhouse client --host localhost --user default --password ci --multiquery < sql/schema.sql
+
+      - name: Load synthetic fixture
+        run: ./clickhouse client --host localhost --user default --password ci --multiquery < tests/fixture.sql
+
+      - name: Run study queries
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for query in sql/queries/*.sql; do
+            echo "Running ${query}"
+            ./clickhouse client --host localhost --user default --password ci --multiquery < "${query}"
+          done
+
+      - name: Assert query results on adversarial rows
+        env:
+          CLICKHOUSE_BIN: ./clickhouse
+          HUB_SQL_REQUIRED: '1'
+        run: python3 -m unittest tests.test_sql -v
