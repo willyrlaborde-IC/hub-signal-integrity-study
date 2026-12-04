@@ -446,3 +446,9 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
   - `sql` (sql.yml): service image `clickhouse/clickhouse-server:26.11.4.11@sha256:630693b4...`. The tarball passed `sha256sum -c`. Server and `clickhouse local` both printed `26.11.4.11`. Schema, fixture and the three queries ran. `tests.test_sql` with `HUB_SQL_REQUIRED=1` ran 19 tests, OK.
   - The script exited 0.
 - Concluded: both jobs pass locally on `b704f77`. The commit that adds this entry changes only `EVIDENCE.md`, which no test or workflow reads. This is not a GitHub Actions run; E41 still holds for Actions.
+
+## E45. Pilot cadence changed to 2 h over 20 h (maintainer decision, before the first live poll)
+
+- Decided, on 4 Dec 2026, before any live poll: the pilot runs one manual poll, then 10 polls 2 h apart (about 20 h), instead of the 6 h cadence in HANDOFF section 5. Targets unchanged (`models:trending`, `models:newest`, top 100 each).
+- Budget: 11 polls x 2 calls = 22 calls, under the unchanged `CALL_BUDGET` of 24. The loop stops on exit code 5 (429, `STOP-429`) or 4 (budget reached).
+- Why: one day was lost before the pilot started; a 2 h interval keeps a useful pilot in 20 h and refines M1 (counter refresh cadence).
