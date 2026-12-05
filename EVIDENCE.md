@@ -462,3 +462,11 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
   - 7 polls, 14 calls, all HTTP 200, 200 rows per poll (100 per list). No `STOP-429`, no short page. `RateLimit` and `RateLimit-Policy` headers present (api bucket, q=500, w=300).
   - 10 of the 24 calls in `CALL_BUDGET` remain unused.
 - Concluded: the pilot has 7 snapshots instead of the 11 planned in E45, with a gap of about 9 h between 01:35Z and 10:39Z. Consecutive deltas (M1) use 2 h intervals except across that gap, where `hub.deltas` computes over the longer interval. Single-poll measures (M2, M3, M4, part of M5) are unaffected. `data/` stays local and is not committed.
+
+## E47. Last 5 polls at a 30 min cadence (maintainer decision, before these polls)
+
+- Decided, on 5 Dec 2026, before the polls it covers: spend the 10 calls left in `CALL_BUDGET` on 5 more polls, the first at once, then 30 min apart. `CALL_BUDGET` stays 24; the collector refuses a sixth poll with exit 4.
+- Why: the pilot ended with 7 snapshots instead of 11 (E46). Polls 30 min apart show whether each counter moves at all under 2 h, which refines M1, and finish the same day.
+- Ran, from 15:12:38Z to 17:12:43Z on 5 Dec 2026, same command and interpreter as E46: polls at 15:12:38Z, 15:42:39Z, 16:12:41Z, 16:42:42Z, 17:12:43Z.
+- Came back: 5 polls, 10 calls, all HTTP 200, 200 rows each. No `STOP-429`, no short page.
+- Concluded: the pilot holds 12 snapshots and 24 calls, all HTTP 200, so `CALL_BUDGET` is spent and any further poll into `data/polls` is refused. Cadences in the data: 2 h (19:35Z to 01:35Z, and 10:39Z to 14:39Z), one gap of about 9 h, one of 33 min (14:39Z to 15:12Z), and 30 min (15:12Z to 17:12Z).
