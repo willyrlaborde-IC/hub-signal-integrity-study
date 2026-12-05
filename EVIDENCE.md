@@ -470,3 +470,22 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
 - Ran, from 15:12:38Z to 17:12:43Z on 5 Dec 2026, same command and interpreter as E46: polls at 15:12:38Z, 15:42:39Z, 16:12:41Z, 16:42:42Z, 17:12:43Z.
 - Came back: 5 polls, 10 calls, all HTTP 200, 200 rows each. No `STOP-429`, no short page.
 - Concluded: the pilot holds 12 snapshots and 24 calls, all HTTP 200, so `CALL_BUDGET` is spent and any further poll into `data/polls` is refused. Cadences in the data: 2 h (19:35Z to 01:35Z, and 10:39Z to 14:39Z), one gap of about 9 h, one of 33 min (14:39Z to 15:12Z), and 30 min (15:12Z to 17:12Z).
+
+## E48. M1–M5 on the 12 pilot snapshots, in ClickHouse and in pure Python, and a benchmark (not an API call)
+
+- Ran, on 5 Dec 2026, on the 12 snapshots of E46–E47 (2,400 rows, 1,300 repos, no duplicate key, no NULL counter), with two implementations in `analysis/`: `measures.sql` in `clickhouse local` 26.11.4.11 (the CI pin; `tests.test_sql` with `HUB_SQL_REQUIRED=1` ran 19 tests, OK, with this binary), and `measures.py`, standard library only, Python 3.13. Both use exact medians and quantiles with linear interpolation (`quantileExactInclusive`, not the `median` of 12a), and M3b keeps the 12a logic and `age_h` of `hub.deltas`. A "pair" is the same repo in two consecutive polls. Groups under 10 repos are dropped. Output is aggregates only: no repo id or author.
+- Came back, identical to 4 decimals in both implementations (50 of 50 values):
+  - M1, share of pairs where the counter changed (pairs): 30 min (520): likes 0.394, trendingScore 0.412, downloads 0, downloadsAllTime 0. 2 h (481): 0.740, 0.690, 0.347, 0.347. 9 h (92): 0.924, 0.891, 0.163, 0.163.
+  - M2: share of the trending top 100 created under 7 days ago: mean 0.417, min 0.34, max 0.45 over 12 polls. 30 new entrants over 21.6 h, about 33 a day.
+  - M3a, likes per hour since creation at the last poll, p50 / p90 / p99 (n): 0–2 d (1,196): 0 / 0 / 2.32. 2–7 d (27): 1.83 / 5.69 / 65.9. 7–30 d (37): 1.20 / 4.99 / 8.60. 30 d+ (40): 0.57 / 2.90 / 6.12.
+  - M3b: 4 Dec, 35 repos scored, 1 above a robust z of 5; 5 Dec, 63 scored, 5 above.
+  - M4: 100 newest models span a median of 32 min; 187 per hour (min 122, max 263) over 12 polls.
+  - M5: 1 negative downloadsAllTime delta in 1,093 pairs. 84% of rows for repos under 48 h old have trendingScore 0. No repo at the 2022-03-02 createdAt floor.
+- Benchmark, end to end (read the JSON lines, compute, print), 5 runs each, median wall time and peak RSS, on a MacBook Air (arm64). Synthetic sets clone every real repo k times under a new id, values and times unchanged; ClickHouse gets a fresh empty `--path` per run. Outputs stayed identical at every size.
+  - Start-up only: ClickHouse 0.04 s, 115 MB; Python 0.01 s, 14 MB.
+  - Real, 2,400 rows: ClickHouse 0.14 s, 200 MB; Python 0.02 s, 21 MB.
+  - x10, 24,000 rows: 0.16 s, 244 MB; 0.12 s, 77 MB.
+  - x100, 240,000 rows: 0.45 s, 508 MB; 1.37 s, 624 MB.
+  - x300, 720,000 rows: 1.34 s, 1,033 MB; 5.73 s, 1,849 MB. One ClickHouse run took 3.72 s, left in the median.
+- Found on the way: `clickhouse local` 26.11 keeps its databases in `~/Library/Application Support/clickhouse-local` between runs on macOS, so a second run of a script with `CREATE TABLE` fails with TABLE_ALREADY_EXISTS. `measures.sql` now starts with `DROP DATABASE IF EXISTS hub SYNC`, and the leftover database was dropped.
+- Concluded: both implementations agree, so the measures do not depend on the engine. At pilot size Python is faster, because ClickHouse start-up dominates; ClickHouse overtakes between 24,000 and 240,000 rows and is about 4 times faster at 720,000, with half the memory. Downloads counters did not move once in 30 min windows and moved in a third of 2 h pairs, while likes moved in 39% of 30 min pairs: downloads look batch-refreshed, likes close to live. These are 12 polls over two lists on 21.6 h, not the whole Hub.
