@@ -452,3 +452,13 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
 - Decided, on 4 Dec 2026, before any live poll: the pilot runs one manual poll, then 10 polls 2 h apart (about 20 h), instead of the 6 h cadence in HANDOFF section 5. Targets unchanged (`models:trending`, `models:newest`, top 100 each).
 - Budget: 11 polls x 2 calls = 22 calls, under the unchanged `CALL_BUDGET` of 24. The loop stops on exit code 5 (429, `STOP-429`) or 4 (budget reached).
 - Why: one day was lost before the pilot started; a 2 h interval keeps a useful pilot in 20 h and refines M1 (counter refresh cadence).
+
+## E46. Pilot run: loop interrupted after 4 polls, relaunched for 3 (live API calls)
+
+- Ran, from 19:35:22Z on 4 Dec 2026 to 14:39:42Z on 5 Dec 2026, on the machine of the maintainer, with the cadence of E45: `python3 -m collector.poll --targets collector/targets.example --user-agent-contact <approved address> --out data/polls`, under Python 3.12 (`uv run --no-project --python '>=3.11'`), as the host Python is 3.9.
+- Came back:
+  - First run: the manual poll at 19:35:22Z, then loop polls at 21:35:24Z, 23:35:25Z and 01:35:26Z. The poll due at 03:35Z never ran: the loop process was gone when checked at 10:35Z. The machine was on battery with the lid closed and the terminal session had been restarted; the exact cause was not established.
+  - Relaunch, 3 polls 2 h apart: 10:39:39Z, 12:39:40Z, 14:39:42Z. An earlier attempt at 10:36:57Z with a placeholder contact was refused by the collector before any request (exit 2) and made no call.
+  - 7 polls, 14 calls, all HTTP 200, 200 rows per poll (100 per list). No `STOP-429`, no short page. `RateLimit` and `RateLimit-Policy` headers present (api bucket, q=500, w=300).
+  - 10 of the 24 calls in `CALL_BUDGET` remain unused.
+- Concluded: the pilot has 7 snapshots instead of the 11 planned in E45, with a gap of about 9 h between 01:35Z and 10:39Z. Consecutive deltas (M1) use 2 h intervals except across that gap, where `hub.deltas` computes over the longer interval. Single-poll measures (M2, M3, M4, part of M5) are unaffected. `data/` stays local and is not committed.
