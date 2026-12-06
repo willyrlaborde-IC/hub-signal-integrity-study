@@ -50,7 +50,7 @@ LOW_REMAINING = 50
 WINDOW_S = 300
 MAX_BODY = 2_000_000
 DEFAULT_LIMIT = 100
-CALL_BUDGET = 24
+CALL_BUDGET = 48  # 24 in HANDOFF section 5; raised once to 48 by the maintainer (EVIDENCE E49)
 STOP_FILE = "STOP-429"
 USER_AGENT_PRODUCT = "hub-signal-integrity-study/0.1"
 

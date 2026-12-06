@@ -2,6 +2,8 @@
 
 Dates: 26 Nov 2026 (session 1, sections A and B) and 27 Nov 2026 (session 2, sections C to E and this summary), Europe/Paris. Status: the 15 feasibility questions are answered or marked unknown. The pilot has not run.
 
+Update, 6 Dec 2026: the pilot has since run, 24 polls and 48 calls from 4 to 6 Dec 2026. This report was not revised; EVIDENCE E45 to E49 hold the run and the measures.
+
 References written `E` plus a number, such as `E01`, point to entries in [EVIDENCE.md](EVIDENCE.md). Every other claim links its source inline. "Unknown" means the evidence ran out.
 
 ## Summary

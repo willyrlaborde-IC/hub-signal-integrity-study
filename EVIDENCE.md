@@ -446,3 +446,69 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
   - `sql` (sql.yml): service image `clickhouse/clickhouse-server:26.11.4.11@sha256:630693b4...`. The tarball passed `sha256sum -c`. Server and `clickhouse local` both printed `26.11.4.11`. Schema, fixture and the three queries ran. `tests.test_sql` with `HUB_SQL_REQUIRED=1` ran 19 tests, OK.
   - The script exited 0.
 - Concluded: both jobs pass locally on `b704f77`. The commit that adds this entry changes only `EVIDENCE.md`, which no test or workflow reads. This is not a GitHub Actions run; E41 still holds for Actions.
+
+## E45. Pilot cadence changed to 2 h over 20 h (maintainer decision, before the first live poll)
+
+- Decided, on 4 Dec 2026, before any live poll: the pilot runs one manual poll, then 10 polls 2 h apart (about 20 h), instead of the 6 h cadence in HANDOFF section 5. Targets unchanged (`models:trending`, `models:newest`, top 100 each).
+- Budget: 11 polls x 2 calls = 22 calls, under the unchanged `CALL_BUDGET` of 24. The loop stops on exit code 5 (429, `STOP-429`) or 4 (budget reached).
+- Why: one day was lost before the pilot started; a 2 h interval keeps a useful pilot in 20 h and refines M1 (counter refresh cadence).
+
+## E46. Pilot run: loop interrupted after 4 polls, relaunched for 3 (live API calls)
+
+- Ran, from 19:35:22Z on 4 Dec 2026 to 14:39:42Z on 5 Dec 2026, on the machine of the maintainer, with the cadence of E45: `python3 -m collector.poll --targets collector/targets.example --user-agent-contact <approved address> --out data/polls`, under Python 3.12 (`uv run --no-project --python '>=3.11'`), as the host Python is 3.9.
+- Came back:
+  - First run: the manual poll at 19:35:22Z, then loop polls at 21:35:24Z, 23:35:25Z and 01:35:26Z. The poll due at 03:35Z never ran: the loop process was gone when checked at 10:35Z. The machine was on battery with the lid closed and the terminal session had been restarted; the exact cause was not established.
+  - Relaunch, 3 polls 2 h apart: 10:39:39Z, 12:39:40Z, 14:39:42Z. An earlier attempt at 10:36:57Z with a placeholder contact was refused by the collector before any request (exit 2) and made no call.
+  - 7 polls, 14 calls, all HTTP 200, 200 rows per poll (100 per list). No `STOP-429`, no short page. `RateLimit` and `RateLimit-Policy` headers present (api bucket, q=500, w=300).
+  - 10 of the 24 calls in `CALL_BUDGET` remain unused.
+- Concluded: the pilot has 7 snapshots instead of the 11 planned in E45, with a gap of about 9 h between 01:35Z and 10:39Z. Consecutive deltas (M1) use 2 h intervals except across that gap, where `hub.deltas` computes over the longer interval. Single-poll measures (M2, M3, M4, part of M5) are unaffected. `data/` stays local and is not committed.
+
+## E47. Last 5 polls at a 30 min cadence (maintainer decision, before these polls)
+
+- Decided, on 5 Dec 2026, before the polls it covers: spend the 10 calls left in `CALL_BUDGET` on 5 more polls, the first at once, then 30 min apart. `CALL_BUDGET` stays 24; the collector refuses a sixth poll with exit 4.
+- Why: the pilot ended with 7 snapshots instead of 11 (E46). Polls 30 min apart show whether each counter moves at all under 2 h, which refines M1, and finish the same day.
+- Ran, from 15:12:38Z to 17:12:43Z on 5 Dec 2026, same command and interpreter as E46: polls at 15:12:38Z, 15:42:39Z, 16:12:41Z, 16:42:42Z, 17:12:43Z.
+- Came back: 5 polls, 10 calls, all HTTP 200, 200 rows each. No `STOP-429`, no short page.
+- Concluded: the pilot holds 12 snapshots and 24 calls, all HTTP 200, so `CALL_BUDGET` is spent and any further poll into `data/polls` is refused. Cadences in the data: 2 h (19:35Z to 01:35Z, and 10:39Z to 14:39Z), one gap of about 9 h, one of 33 min (14:39Z to 15:12Z), and 30 min (15:12Z to 17:12Z).
+
+## E48. M1–M5 on the 12 pilot snapshots, in ClickHouse and in pure Python, and a benchmark (not an API call)
+
+- Ran, on 5 Dec 2026, on the 12 snapshots of E46–E47 (2,400 rows, 1,300 repos, no duplicate key, no NULL counter), with two implementations in `analysis/`: `measures.sql` in `clickhouse local` 26.11.4.11 (the CI pin; `tests.test_sql` with `HUB_SQL_REQUIRED=1` ran 19 tests, OK, with this binary), and `measures.py`, standard library only, Python 3.13. Both use exact medians and quantiles with linear interpolation (`quantileExactInclusive`, not the `median` of 12a), and M3b keeps the 12a logic and `age_h` of `hub.deltas`. A "pair" is the same repo in two consecutive polls. Groups under 10 repos are dropped. Output is aggregates only: no repo id or author.
+- Came back, identical to 4 decimals in both implementations (50 of 50 values):
+  - M1, share of pairs where the counter changed (pairs): 30 min (520): likes 0.394, trendingScore 0.412, downloads 0, downloadsAllTime 0. 2 h (481): 0.740, 0.690, 0.347, 0.347. 9 h (92): 0.924, 0.891, 0.163, 0.163.
+  - M2: share of the trending top 100 created under 7 days ago: mean 0.417, min 0.34, max 0.45 over 12 polls. 30 new entrants over 21.6 h, about 33 a day.
+  - M3a, likes per hour since creation at the last poll, p50 / p90 / p99 (n): 0–2 d (1,196): 0 / 0 / 2.32. 2–7 d (27): 1.83 / 5.69 / 65.9. 7–30 d (37): 1.20 / 4.99 / 8.60. 30 d+ (40): 0.57 / 2.90 / 6.12.
+  - M3b: 4 Dec, 35 repos scored, 1 above a robust z of 5; 5 Dec, 63 scored, 5 above.
+  - M4: 100 newest models span a median of 32 min; 187 per hour (min 122, max 263) over 12 polls.
+  - M5: 1 negative downloadsAllTime delta in 1,093 pairs. 84% of rows for repos under 48 h old have trendingScore 0. No repo at the 2022-03-02 createdAt floor.
+- Benchmark, end to end (read the JSON lines, compute, print), 5 runs each, median wall time and peak RSS, on a MacBook Air (arm64). Synthetic sets clone every real repo k times under a new id, values and times unchanged; ClickHouse gets a fresh empty `--path` per run. Outputs stayed identical at every size.
+  - Start-up only: ClickHouse 0.04 s, 115 MB; Python 0.01 s, 14 MB.
+  - Real, 2,400 rows: ClickHouse 0.14 s, 200 MB; Python 0.02 s, 21 MB.
+  - x10, 24,000 rows: 0.16 s, 244 MB; 0.12 s, 77 MB.
+  - x100, 240,000 rows: 0.45 s, 508 MB; 1.37 s, 624 MB.
+  - x300, 720,000 rows: 1.34 s, 1,033 MB; 5.73 s, 1,849 MB. One ClickHouse run took 3.72 s, left in the median.
+- Found on the way: `clickhouse local` 26.11 keeps its databases in `~/Library/Application Support/clickhouse-local` between runs on macOS, so a second run of a script with `CREATE TABLE` fails with TABLE_ALREADY_EXISTS. `measures.sql` now starts with `DROP DATABASE IF EXISTS hub SYNC`, and the leftover database was dropped.
+- Concluded: both implementations agree, so the measures do not depend on the engine. At pilot size Python is faster, because ClickHouse start-up dominates; ClickHouse overtakes between 24,000 and 240,000 rows and is about 4 times faster at 720,000, with half the memory. Downloads counters did not move once in 30 min windows and moved in a third of 2 h pairs, while likes moved in 39% of 30 min pairs: downloads look batch-refreshed, likes close to live. These are 12 polls over two lists on 21.6 h, not the whole Hub.
+
+## E49. Call budget raised from 24 to 48 for an overnight extension (maintainer decision, before these polls)
+
+- Decided, at 19:45Z on 5 Dec 2026, after the 24 calls of E46–E47 were spent and before any further call: `CALL_BUDGET` in `collector/poll.py` goes from 24 to 48, once. HANDOFF section 5 set about 24 list calls and "nothing more without asking"; this is the maintainer's answer to that ask. The output folder stays `data/polls`, so the ledger keeps counting from 24 and the new cap is enforced the same way (exit 4). Targets unchanged.
+- Plan: 12 polls, the first at once, then 1 h apart, until about 08:00Z on 6 Dec 2026. 24 calls, about 2 per hour, against an `api` rate-limit bucket of 500 per 5 min (E46).
+- Why: M1 in E48 does not settle how often the downloads counters refresh (0 of 520 changes in 30 min, 35% of pairs in 2 h, 16% over the 9 h gap). Hourly polls through the night should show the refresh period, give M2 and M4 a full 24 h cycle, and add a day to M3b.
+- Tests after the change: `python3 -m unittest discover -s tests` ran 69 tests, OK, 19 skipped. The tests pass their own budget, so none depends on the constant.
+- Run: 12 polls from 19:46:32Z on 5 Dec to 06:46:48Z on 6 Dec 2026, 1 h apart, each writing 200 rows. One earlier start at 19:46:19Z was refused by the collector (exit 2, the contact was a placeholder) before any call. Totals for `data/polls`: 24 polls, 48 of 48 calls, all HTTP 200, 4,800 rows, 2,503 distinct repos, no `STOP-429`. The budget is now spent; no further call without a new decision.
+- Measures rerun on the 24 snapshots with `analysis/measures.sql` (clickhouse local 26.11.4.11, fresh `--path`, 0.85 s wall) and `analysis/measures.py` (0.06 s). `analysis/compare.py`: 52 values in common, 52 identical, 0 differences. No new Hub call during the analysis.
+- Downloads refresh (the question behind this extension). Of the 23 intervals between consecutive polls, `downloads` and `downloadsAllTime` changed in most pairs in exactly two, the intervals ending 01:35Z (80% of 97 pairs) and 12:39Z on 5 Dec (78% of 98). Three earlier intervals show smaller shares (3%, 11%, 16%). In the 18 intervals after 12:39Z on 5 Dec, about 18 h and 1,804 pairs, neither counter changed once, while `likes` changed in 34% to 93% of pairs per interval and `trendingScore` in 34% to 77%. So the counters are refreshed in batches at irregular times, two batches about 11 h apart and then none for at least 18 h; no fixed period. M1 by gap bucket, now with the hourly pairs in the "~2 h" bucket: downloads changed in 0% of 520 pairs at ~30 min, 11% of 1,569 at ~2 h, 8% of 191 at ~9 h; likes 39%, 72%, 90%.
+- M2: the share of the top 100 trending created under 7 days ago stays at 42% on average (34% to 45% over 24 polls); 48 entrants, 32.7 per day.
+- M3a: likes per hour since creation, p99 by age: 1.0 under 2 days (2,382 rows), 53.2 for 2–7 days, 9.3 for 7–30 days, 6.1 over 30 days. Medians 0, 2.4, 1.3, 0.5.
+- M3b: robust z above 5 for 1 of 35 scored repos on 4 Dec, 4 of 64 on 5 Dec, 3 of 36 on 6 Dec. On 5 Dec E48 had 5 of 63: the z is computed against the same day's peers, so the evening polls added a peer and moved one repo under the threshold.
+- M4: median 151 new models per hour (97 to 263), down from 187 in E48 because the night hours are now in the sample; the 100 newest span a median of 40 min.
+- M5: 1 negative `downloadsAllTime` delta in 2,280 pairs (same as E48); 84% of rows for repos under 48 h old have `trendingScore` 0 or null; no `createdAt` on the floor value.
+- Consequence for detection: a download count read from the public list API can be up to a day old, so it cannot time a burst to the hour; likes and `trendingScore` move within the hour and are the usable short-latency signals.
+- Tests after the run: from the repo root, 69 tests, 1 error, 19 skipped. The error is `test_example_dry_run_prints_two_model_lists`: it runs the CLI with the default `--out data/polls`, which now holds 48 spent calls, so the budget check (which comes before the dry-run branch) exits 4. With the budget at 24 it fails the same way. Run from a folder with no `data/polls` (`PYTHONPATH=<repo> python -m unittest discover -s <repo>/tests`), 69 tests, OK, 19 skipped. The test depends on the local data folder; not changed here.
+
+## E50. Dry-run test isolated from the local data folder; status lines updated (not an API call)
+
+- `test_example_dry_run_prints_two_model_lists` now passes `--out` pointing into its own temporary folder, so it no longer reads the ledger in `./data/polls` (E49 found it failing from the repo root once 48 calls were spent). No change to `collector/poll.py`.
+- README "Running a poll" no longer says no live poll has run: it points to E45 to E49 and to the `analysis/` scripts. REPORT.md keeps its dated status line and adds a dated update that the pilot has since run; the report text itself was not revised.
+- The comments and printed labels of the `analysis/` scripts (E48) were in French; they are now in English, like the rest of the repo. No query or computation changed: rerun on the 24 snapshots, `measures.sql` and `measures.py` still agree on all 52 values, and both match the E49 output. Tests from the repo root: 69 tests, OK, 19 skipped.
