@@ -66,7 +66,7 @@ When GitHub Actions cannot run, `tools/ci-local.sh` runs the jobs of both workfl
 
 ## Running a poll
 
-The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E45 to E49). `analysis/measures.sql` (clickhouse local) and `analysis/measures.py` (standard library only) compute the five aggregate measures from the snapshot files, `analysis/compare.py` checks that the two agree, and `analysis/bench.sh` times them (E48, E49). These are the steps the code supports.
+The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E45 to E49). `analysis/measures.sql` (clickhouse local) and `analysis/measures.py` (standard library only) compute the five aggregate measures from the snapshot files, `analysis/compare.py` checks that the two agree, and `analysis/bench.sh` times them (E48, E49). Both read only the 24 pilot polls by default, since the later enrichment polls share `data/polls`; `measures.py --all` reads every row (E56). These are the steps the code supports.
 
 1. `python3 -m collector.poll --targets collector/targets.example --user-agent-contact you@example.com --dry-run` prints the planned GET requests and calls nothing, so a placeholder address is enough here.
 2. The same command with `--out data/polls` instead of `--dry-run`, and the approved address instead of the placeholder, runs one poll. It writes `data/polls/snapshots-<stamp>.jsonl` and keeps every response, with its status and headers, under `data/polls/raw-<stamp>/`. `data/` is git-ignored.

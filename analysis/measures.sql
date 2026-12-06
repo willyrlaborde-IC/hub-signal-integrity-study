@@ -1,5 +1,6 @@
 -- M1–M5, aggregates only (no repo_id or author in the output).
 -- Run from the snapshots folder: `clickhouse local --multiquery < measures.sql`.
+-- Reads the pilot polls only (polled_at up to 2026-12-06 06:46:48 UTC, E56).
 -- Output: one JSON line per value {"m","k","v"}; v rounded to 4 decimals.
 -- Choices shared with measures.py, so that the two outputs compare value for value:
 --   * exact medians and quantiles, linear interpolation (quantileExactInclusive);
@@ -47,7 +48,10 @@ FROM file('*.jsonl', JSONEachRow,
   'repo_type String, repo_id String, hub_oid String, polled_at DateTime(\'UTC\'), author String,
    pipeline_tag String, library_name String, likes UInt32, downloads Nullable(UInt64),
    downloads_all_time Nullable(UInt64), trending_score Nullable(Float64), created_at DateTime64(3, \'UTC\'),
-   last_modified Nullable(DateTime64(3, \'UTC\')), trending_rank Nullable(UInt16), in_newest Bool');
+   last_modified Nullable(DateTime64(3, \'UTC\')), trending_rank Nullable(UInt16), in_newest Bool')
+-- Only the 24 pilot polls (E56): the enrichment polls of E54-E55 share the folder.
+-- Same bound as PILOT_LAST_POLL in measures.py and analysis/hunt/common.py.
+WHERE polled_at <= toDateTime('2026-12-06 06:46:48', 'UTC');
 
 CREATE TEMPORARY TABLE polls AS
 SELECT polled_at, row_number() OVER (ORDER BY polled_at) AS idx
