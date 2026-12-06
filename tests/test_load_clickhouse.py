@@ -77,6 +77,7 @@ class LoaderTests(unittest.TestCase):
             marker = folder / "client-ran"
             _write_client(folder / "fake-clickhouse", '#!/bin/sh\ntouch "$MARKER"\n')
             env = os.environ.copy()
+            env["PYTHON"] = sys.executable
             env["CLICKHOUSE_CLIENT"] = str(folder / "fake-clickhouse")
             env["MARKER"] = str(marker)
             proc = subprocess.run(
@@ -122,6 +123,7 @@ class LoaderTests(unittest.TestCase):
                 'cat >> "$CAPTURE/stdin"\n',
             )
             env = os.environ.copy()
+            env["PYTHON"] = sys.executable
             env["CLICKHOUSE_CLIENT"] = str(folder / "fake-clickhouse")
             env["CLICKHOUSE_PASSWORD"] = "local-test"
             env["CAPTURE"] = str(capture)
@@ -163,6 +165,7 @@ class LoaderTests(unittest.TestCase):
             (folder / "a.jsonl").write_text(row, encoding="ascii")
             _write_client(folder / "fake-clickhouse", "#!/bin/sh\ncat >/dev/null\n")
             env = os.environ.copy()
+            env["PYTHON"] = sys.executable
             env["CLICKHOUSE_CLIENT"] = str(folder / "fake-clickhouse")
             proc = subprocess.run(
                 ["bash", str(ROOT / "collector" / "load_clickhouse.sh"), str(folder)],
@@ -183,7 +186,7 @@ class LoaderTests(unittest.TestCase):
             proc = subprocess.run(
                 ["bash", str(ROOT / "collector" / "load_clickhouse.sh"), str(plain)],
                 cwd=ROOT,
-                env=os.environ.copy(),
+                env={**os.environ, "PYTHON": sys.executable},
                 check=False,
                 capture_output=True,
                 text=True,
@@ -198,6 +201,7 @@ class LoaderTests(unittest.TestCase):
             marker = folder / "client-ran"
             _write_client(folder / "fake-clickhouse", '#!/bin/sh\ntouch "$MARKER"\n')
             env = os.environ.copy()
+            env["PYTHON"] = sys.executable
             env["CLICKHOUSE_CLIENT"] = str(folder / "fake-clickhouse")
             env["MARKER"] = str(marker)
             proc = subprocess.run(

@@ -15,11 +15,18 @@
 #   CLICKHOUSE_USER       default default
 #   CLICKHOUSE_PASSWORD   read by the client from the environment, never put on argv
 #   CLICKHOUSE_CLIENT     executable, or "clickhouse" to run "clickhouse client"
+#   PYTHON                interpreter for the JSON lines check, default python3 (needs 3.11+)
 
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 COLUMNS="repo_type, repo_id, hub_oid, polled_at, author, pipeline_tag, library_name, likes, downloads, downloads_all_time, trending_score, created_at, last_modified, trending_rank, in_newest"
+
+PYTHON=${PYTHON:-python3}
+if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+  echo "$PYTHON is older than Python 3.11; set PYTHON to a 3.11+ interpreter" >&2
+  exit 2
+fi
 
 if [[ $# -ne 1 ]]; then
   echo "Usage: collector/load_clickhouse.sh <file.jsonl-or-directory>" >&2
@@ -50,7 +57,7 @@ fi
 
 ready=()
 for file in "${files[@]}"; do
-  count=$(PYTHONPATH="$ROOT" python3 -m collector.poll --check-jsonl "$file")
+  count=$(PYTHONPATH="$ROOT" "$PYTHON" -m collector.poll --check-jsonl "$file")
   if [[ "$count" == "0" ]]; then
     echo "skipping empty file: $file" >&2
     continue

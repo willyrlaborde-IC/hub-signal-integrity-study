@@ -1,7 +1,12 @@
 """Light tests for analysis/hunt (E51): hashing, loading, bursts, the curveball null. Synthetic data only."""
 from __future__ import annotations
 
+import contextlib
+import csv
+import io
 import json
+import os
+import stat
 import random
 import sys
 import tempfile
@@ -69,6 +74,117 @@ class HuntTests(unittest.TestCase):
     def test_co_jump_pairs(self):
         rows = [frozenset({1, 2, 3}), frozenset({1, 2, 3, 4}), frozenset({5})]
         self.assertEqual(hunt.co_jump_pairs(rows, 3), [(0, 1)])
+
+
+def write_polls(folder, npolls=3, flagged_downloads=0):
+    """12 trending repos; downloads move for all but one at the second poll (a batch refresh).
+    synthetic-org/widget-flag keeps 60 likes and few downloads, so H1 flags it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for h in range(npolls):
+        rows = [row(f"synthetic-org/widget-{n:02d}", f"2026-12-05 {h:02d}:00:00", likes=5, downloads=100 if h == 0 else 200,
+                    rank=n + 1, created="2026-11-01 00:00:00.000") for n in range(11)]
+        rows.append(row("synthetic-org/widget-flag", f"2026-12-05 {h:02d}:00:00", likes=60, downloads=flagged_downloads,
+                        rank=12, created="2026-11-01 00:00:00.000"))
+        (folder / f"snapshots-{h}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def run_hunt(polls, out):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = hunt.main(["hunt.py", str(polls), str(out)])
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def review_rows(out):
+    with open(out / "review-list.csv", newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))[1:]
+
+
+class HuntMainTests(unittest.TestCase):
+    """End to end on synthetic snapshots (AUDIT findings 5, 6, 8, 12)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.polls, self.out = self.root / "polls", self.root / "hunt"
+        write_polls(self.polls)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_flags_and_keeps_repo_ids_off_stdout(self):
+        code, stdout, _ = run_hunt(self.polls, self.out)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["flags_by_hypothesis"].get("H1"), 1)
+        self.assertNotIn("synthetic-org", stdout)
+        self.assertNotIn("synthetic-org", (self.out / "flags.csv").read_text())
+
+    def test_review_list_is_private(self):
+        run_hunt(self.polls, self.out)
+        mode = stat.S_IMODE(os.stat(self.out / "review-list.csv").st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_rerun_keeps_verdicts_and_notes(self):
+        run_hunt(self.polls, self.out)
+        rows = review_rows(self.out)
+        rows[0][5], rows[0][6] = "no", "checked by hand"
+        with open(self.out / "review-list.csv", "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([hunt.REVIEW_HEADER] + rows)
+        code, _, _ = run_hunt(self.polls, self.out)
+        self.assertEqual(code, 0)
+        self.assertEqual(review_rows(self.out)[0][5:], ["no", "checked by hand"])
+
+    def test_rerun_refuses_to_drop_a_reviewed_row(self):
+        run_hunt(self.polls, self.out)
+        rows = review_rows(self.out)
+        rows[0][5] = "unsure"
+        with open(self.out / "review-list.csv", "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([hunt.REVIEW_HEADER] + rows)
+        write_polls(self.polls, flagged_downloads=500)  # no longer flagged by H1
+        before = (self.out / "review-list.csv").read_bytes()
+        code, _, stderr = run_hunt(self.polls, self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("no longer flagged", stderr)
+        self.assertEqual((self.out / "review-list.csv").read_bytes(), before)
+
+    def test_null_downloads_are_unknown_not_zero(self):
+        write_polls(self.polls, flagged_downloads=None)
+        code, stdout, _ = run_hunt(self.polls, self.out)
+        self.assertEqual(code, 0)
+        self.assertNotIn("H1", json.loads(stdout)["flags_by_hypothesis"])
+
+    def test_too_few_snapshots_is_a_clear_refusal(self):
+        for p in self.polls.glob("snapshots-*"):
+            p.unlink()
+        write_polls(self.polls, npolls=1)
+        code, _, stderr = run_hunt(self.polls, self.out)
+        self.assertEqual(code, 2)
+        self.assertIn("at least 2 snapshots", stderr)
+
+    def test_two_snapshots_run(self):
+        for p in self.polls.glob("snapshots-*"):
+            p.unlink()
+        write_polls(self.polls, npolls=2)
+        self.assertEqual(run_hunt(self.polls, self.out)[0], 0)
+
+    def test_h3_does_not_depend_on_the_salt(self):
+        # Random like jumps, so the null distribution depends on the row order.
+        rng = random.Random(7)
+        polls = self.root / "jumps"
+        polls.mkdir()
+        likes = {n: 0 for n in range(14)}
+        for h in range(8):
+            rows = []
+            for n in range(14):
+                likes[n] += rng.choice((0, 0, 1, 12))
+                rows.append(row(f"synthetic-org/jumper-{n:02d}", f"2026-12-05 {h:02d}:00:00", likes=likes[n], rank=n + 1))
+            (polls / f"snapshots-{h}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+        def h3_out(salt):
+            out = hunt.h3(common.load(str(polls), salt), m=2, draws=30)[0]
+            return json.dumps(out, sort_keys=True)
+        outs = {h3_out(s) for s in (b"a", b"b", b"c", b"d", b"e", b"f")}
+        self.assertEqual(len(outs), 1)
 
 
 if __name__ == "__main__":

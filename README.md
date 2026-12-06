@@ -18,7 +18,7 @@ The one named public case in the report is `Open-OSS/privacy-filter`, cited from
 
 ## Status
 
-Pilot pending. No poller has run. The feasibility decision in [REPORT.md](REPORT.md) is go, with the narrower scope above. A pilot still needs an approved contact address in the User-Agent. That approval is a manual gate. The code checks only that the contact looks like an email address, so a placeholder such as `you@example.com` passes.
+The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E45 to E49). The feasibility decision in [REPORT.md](REPORT.md) is go, with the narrower scope above. Every live run needs an approved contact address in the User-Agent. That approval is a manual gate. The code checks only that the contact looks like an email address, so a placeholder such as `you@example.com` passes.
 
 [EVIDENCE.md](EVIDENCE.md) is the log behind the report. [REVIEW.md](REVIEW.md) records an independent check and how each finding was closed.
 
@@ -70,8 +70,8 @@ The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E
 
 1. `python3 -m collector.poll --targets collector/targets.example --user-agent-contact you@example.com --dry-run` prints the planned GET requests and calls nothing, so a placeholder address is enough here.
 2. The same command with `--out data/polls` instead of `--dry-run`, and the approved address instead of the placeholder, runs one poll. It writes `data/polls/snapshots-<stamp>.jsonl` and keeps every response, with its status and headers, under `data/polls/raw-<stamp>/`. `data/` is git-ignored.
-3. The raw logs are the call ledger. A run that would take the folder past `CALL_BUDGET` calls is refused with exit 4. The [HANDOFF](HANDOFF.md) section 5 cap was 24; the maintainer raised it once to 48 for an overnight extension of the pilot (E49). The count is per output folder. A new `--out` folder, or a deleted `raw-*` folder, starts the count again, so keep one folder for the whole pilot.
-4. After an HTTP 429 the poller writes `data/polls/STOP-429` and exits 5. Every later run into the same folder exits 3 until a person reviews and removes that file. A run into another folder does not see it.
+3. The raw logs are the call ledger. A run that would take the folder past `CALL_BUDGET` calls is refused with exit 4. The [HANDOFF](HANDOFF.md) section 5 cap was 24; the maintainer raised it once to 48 for an overnight extension of the pilot (E49). The count is per output folder. A live run locks the folder, so a second run started while the first is still running exits 6 instead of sharing the budget. A new `--out` folder, or a deleted `raw-*` folder, starts the count again, so keep one folder for the whole pilot.
+4. After an HTTP 429 the poller writes `data/polls/STOP-429` and exits 5. Every later run into the same folder exits 3 until a person reviews and removes that file, even when that 429 used the last call of the budget. A 429 whose body cannot be read still writes the latch. A run into another folder does not see it.
 5. A list page shorter than `--limit` prints a warning, and says so when the `Link` header names a next page. The poller does not follow it.
 6. `collector/load_clickhouse.sh data/polls` loads the snapshot files into `hub.snapshots`. It reads `CLICKHOUSE_PASSWORD` from the environment and never puts it on the command line.
 
