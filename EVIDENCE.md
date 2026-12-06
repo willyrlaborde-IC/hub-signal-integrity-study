@@ -512,3 +512,48 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
 - `test_example_dry_run_prints_two_model_lists` now passes `--out` pointing into its own temporary folder, so it no longer reads the ledger in `./data/polls` (E49 found it failing from the repo root once 48 calls were spent). No change to `collector/poll.py`.
 - README "Running a poll" no longer says no live poll has run: it points to E45 to E49 and to the `analysis/` scripts. REPORT.md keeps its dated status line and adds a dated update that the pilot has since run; the report text itself was not revised.
 - The comments and printed labels of the `analysis/` scripts (E48) were in French; they are now in English, like the rest of the repo. No query or computation changed: rerun on the 24 snapshots, `measures.sql` and `measures.py` still agree on all 52 values, and both match the E49 output. Tests from the repo root: 69 tests, OK, 19 skipped.
+
+## E51. Bounded threat hunt on the 24 pilot snapshots: four hypotheses tested (not an API call)
+
+- Ran, on 6 Dec 2026, `analysis/hunt/hunt.py` (standard library, Python 3.13 through `uv`, about 6 s) on the 24 snapshots of E46–E49. No Hub call: the budget stays at 48 of 48, `CALL_BUDGET` unchanged, and no enrichment call was made. `tests/test_hunt.py` (7 tests, synthetic data) covers the hashing, the loader, the burst window and the null model; from the repo root, 76 tests, OK, 19 skipped.
+- Privacy. `repo_id` and `author` are replaced at load time by a SHA-256 hash with a random salt kept in `data/hunt/salt` (git-ignored). The script prints aggregates only; flagged repos go, hashed, to `data/hunt/flags.csv`, and with their real id to `data/hunt/review-list.csv` (mode 600, git-ignored, never printed) for the maintainer to open by hand. Results below are counts and shares over groups of at least 10 repos; no repo or author is named here.
+- Data facts found on the way: 2,452 distinct repo ids (133 seen in the trending list, 2,321 in the newest list, 2 in both). The 2,503 "distinct repos" of E49 counts distinct `hub_oid`, which changes for a repo between polls (51 more values than repo ids), so it is a commit-level id, not a repo id. All rows are models: the repo type cannot be used as a control.
+- The download lag control. Download counters change in a majority of pairs only in the intervals ending 01:35Z and 12:39Z on 5 Dec (E49); 12:39Z is taken as the last refresh. A repo created after it has no download count to read; none of the 133 trending repos was.
+
+### H1. Likes without use (axis 1)
+
+- Rule: in the trending list, last observed likes >= 50 and downloads < 50, for repos created at least 24 h before the last download refresh.
+- Result: 7 of 127 eligible trending repos (5.5%). All 7 show downloads = 0 at every poll, so the downloads threshold does not matter (10, 50 or 100 give the same 7). Sensitivity over likes >= 20/50/100/200 and a margin of 0/24/72 h before the refresh: 5 to 10 repos, 3.9% to 7.5%. With a 72 h margin, 6 of 103.
+- The 7 kept gaining likes in the window at a pace close to the other trending repos (median +39 likes over the window against +48).
+- Plausible legitimate explanations: download counts on the Hub depend on which files are fetched and on the library, so a repo whose files are not counted (weights hosted elsewhere, an announcement or placeholder repo, a format that the counter does not cover) can show 0 downloads with real interest; 3 of the 7 have no library tag, against 29 of the 127 eligible. Gated repos are not distinguishable in the list data.
+- Status: a robust, two-sided shape (likes accumulating, zero counted use), worth a human look. Precision unknown until the review list is checked.
+
+### H2. Creation bursts (axis 3)
+
+- Population: 2,321 new models by 1,219 authors; the top 10 authors made 14.9%; 24 authors made >= 10, 66 made >= 5; 903 made exactly one.
+- Rule: >= 5 new repos by one author within 10 minutes (densest window per author). Each burst is classed from metadata and names, computed in memory: "variants" when >= 80% of the burst shares one (pipeline_tag, library_name) pair and the mean common-prefix ratio of the names is >= 0.4 (for example quantizations of one base); "heterogeneous" when the modal pair covers < 60%; otherwise "same tags, distinct names".
+- Result: 25 authors, 250 repos (10.8% of the new models seen). Variants: 11 bursts, 108 repos. Same tags, distinct names: 8 bursts, 83 repos. Heterogeneous: 6 bursts, 59 repos. 8 of the 25 bursts carry no pipeline or library tag at all.
+- Visibility: 9 of the 250 burst repos had a like at their last poll (3.6%), against 58 of the 2,071 other new repos (2.8%); none of the burst repos reached the trending list, against 2 of the others.
+- Plausible legitimate explanations: automated publishing of quantizations and conversions, training sweeps and checkpoints pushed by script, course or benchmark submissions. The newest list caught only part of the creations (100 per poll, gaps up to 9 h), so bursts are a lower bound.
+- Status: bursts are real and frequent, but in this window they bring no visibility. As a ranking-abuse signal it does not hold; as a volume or spam signal it needs the content, which the list data does not give.
+
+### H3. Synchronized like jumps (axis 1, a proxy for co-likes)
+
+- Population: the 72 repos present in the trending list at both ends of all 22 intervals of at most 3 h (the 9 h overnight gap is dropped). A jump is an interval where likes per hour reach max(5, 5 x the repo's own median likes per hour). Two repos co-jump when they jump together in >= 3 intervals.
+- Null model: curveball randomisation of the repo x interval jump matrix, which keeps each repo's number of jumps and each interval's number of jumps (so the daily activity cycle is kept), 200 draws, seed 51.
+- Result: 103 jumps; 34 co-jumping pairs against 23.2 expected (95th percentile 31, p = 0.025), involving 15 repos; 0 of the 34 pairs share an author. Sensitivity: with a 3 x multiplier, 220 pairs against 182.8 (p = 0.005) for >= 3 shared intervals and 77 against 56.0 (p = 0.005) for >= 4; with 5 x and >= 4, 10 against 3.8 (p = 0.005). A circular-shift null, which does not keep the daily cycle, gives an excess of 5 to 15 times and is not used, because the daily cycle alone explains most co-jumping.
+- Plausible legitimate explanations: one event sending the same audience to several models (a release covered by a newsletter or social post, a leaderboard update); jumps that cluster in time for each repo (the curveball null does not keep that order); hour-level resolution, far coarser than a real like campaign.
+- Status: a small, consistent excess (about 1.2 to 2.6 times the null) that is not explained by shared authorship. Weak on its own: only the likers endpoint, which this study does not call, could tell shared audiences from shared accounts.
+
+### H4. trendingScore against new likes (axis 1)
+
+- Pairs of consecutive polls in the trending list, intervals of at most 3 h (2,160 pairs). The correlation between the change in likes and the change in trendingScore depends on the repo's age: 0.62 under 3 days (474 pairs), 0.07 for 3 to 7 days, -0.34 for 7 to 30 days, -0.48 over 30 days. The median trendingScore gained per new like, when at least 5 likes arrived, is 0.42, 0.04, 0, 0 in the same buckets.
+- Model on the repos under 3 days old (34 repos): change in score = a + b x change in likes, refit 3 times on the inliers (|residual| <= 5 robust standard deviations). b = 0.71, a = -0.69, robust sd 1.14, inlier correlation 0.94. Extreme pairs (|residual| > 5 robust sd and >= 10 points): 20 pairs over 11 repos, 9 with more score than the likes predict, 11 with less; the most common interval holds 4 of them, so they are not one global recompute.
+- Across all 2,290 pairs of both lists, likes went down in 8.
+- Plausible legitimate explanations: the trendingScore formula is not public and weighs recency (likes on older repos barely move it, and the negative correlation for older repos fits likes leaving a time window); counters and score can be refreshed at different moments within an interval; a score below the model could also mean the platform already discounts some likes, which only Hub data can confirm.
+- Status: the age dependence is the robust finding: in this sample, public likes move trendingScore only during a repo's first days, which is where an inflation attempt would have to concentrate. The residual flags are few and mixed in sign; they are review candidates, not a signal yet.
+
+### Limits
+
+- Two public lists (top 100 trending, 100 newest), 24 polls over about 35 h, one weekend; public counters are themselves delayed (downloads by up to a day, E49). No like timestamps, no likers, no account data. Thresholds were set after a first look at the same data, so the counts are descriptive, not confirmatory.
+- Next step: the maintainer opens `data/hunt/review-list.csv` (59 lines: 7 H1, 25 H2, 15 H3, 11 H4) and reports, per hypothesis, how many flags have a visible legitimate explanation; that gives a first precision for each signal. An optional enrichment (the detail endpoint `/api/models/{id}` for the flagged repos, about 50 calls) would need a new budget decision recorded here first.
