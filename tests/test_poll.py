@@ -21,7 +21,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from collector.poll import (  # noqa: E402
+    CALL_BUDGET,
     DATASET_EXPAND,
+    FORBIDDEN_SEGMENTS,
+    MODEL_ENRICH_ITEM_EXPAND,
+    MODEL_ENRICH_LIST_EXPAND,
     MODEL_EXPAND,
     SNAPSHOT_COLUMNS,
     HttpResponse,
@@ -771,7 +775,7 @@ class TransportEdgeTests(unittest.TestCase):
 
     def test_call_budget_refuses_a_large_target_file_even_in_a_dry_run(self) -> None:
         targets = self.out / "targets.txt"
-        targets.write_text("".join(f"models/synthetic-org/widget-{n:04d}\n" for n in range(1, 51)), encoding="utf-8")
+        targets.write_text("".join(f"models/synthetic-org/widget-{n:04d}\n" for n in range(1, CALL_BUDGET + 2)), encoding="utf-8")
         stdout = io.StringIO()
         with patch("sys.stderr", self.stderr), patch("sys.stdout", stdout):
             with self.assertRaises(SystemExit) as caught:
@@ -870,6 +874,145 @@ class TransportEdgeTests(unittest.TestCase):
             with self.subTest(line=line):
                 with self.assertRaises(ValueError):
                     parse_target(line, 1)
+
+
+
+class EnrichTests(unittest.TestCase):
+    """--enrich (EVIDENCE E53): tags and gated on model lists, plus siblings on model details."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self._tmp.name)
+        self.targets = self.out / "targets.txt"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_default_urls_are_unchanged(self) -> None:
+        for line in ("models:trending", "models:newest", f"models/{REPO}"):
+            url = build_url(parse_target(line, 1), 100)
+            with self.subTest(line=line):
+                for key in ("tags", "gated", "siblings"):
+                    self.assertNotIn(f"expand[]={key}", url)
+
+    def test_enriched_list_url_adds_tags_and_gated_only(self) -> None:
+        url = build_url(parse_target("models:trending", 1), 100, enrich=True)
+        assert_metadata_url(url)
+        for key in MODEL_EXPAND + ("tags", "gated"):
+            self.assertIn(f"expand[]={key}", url)
+        self.assertNotIn("siblings", url)
+        self.assertEqual(MODEL_ENRICH_LIST_EXPAND, MODEL_EXPAND + ("tags", "gated"))
+
+    def test_enriched_item_url_adds_siblings_gated_tags(self) -> None:
+        url = build_url(parse_target(f"models/{REPO}", 1), 100, enrich=True)
+        self.assertEqual(
+            url,
+            "https://huggingface.co/api/models/synthetic-org/widget-0001?"
+            + "&".join(f"expand[]={key}" for key in MODEL_ENRICH_ITEM_EXPAND),
+        )
+        for key in ("siblings", "gated", "library_name", "downloads", "tags", "likes", "createdAt"):
+            self.assertIn(f"expand[]={key}", url)
+        assert_metadata_url(url)
+
+    def test_siblings_is_refused_on_a_list_url(self) -> None:
+        listing = build_url(parse_target("models:trending", 1), 100, enrich=True)
+        with self.assertRaises(UrlRefused):
+            assert_metadata_url(listing + "&expand[]=siblings")
+        assert_metadata_url("https://huggingface.co/api/models/synthetic-org/widget-0001?expand[]=siblings")
+
+    def test_file_and_liker_paths_stay_forbidden(self) -> None:
+        self.assertEqual(FORBIDDEN_SEGMENTS, frozenset({"resolve", "blob", "raw", "tree", "likers", "users"}))
+        for url in (
+            "https://huggingface.co/api/models/synthetic-org/widget-0001/likers?expand[]=siblings",
+            "https://huggingface.co/api/models/synthetic-org/widget-0001/tree?expand[]=tags",
+        ):
+            with self.subTest(url=url), self.assertRaises(UrlRefused):
+                assert_metadata_url(url)
+
+    def test_enrich_refuses_datasets(self) -> None:
+        with self.assertRaises(ValueError):
+            build_url(parse_target("datasets:newest", 1), 100, enrich=True)
+        self.targets.write_text(f"models:trending\ndatasets/{DATA_REPO}\n", encoding="utf-8")
+
+        def forbidden(*_args: object, **_kwargs: object) -> HttpResponse:
+            raise AssertionError("refused run called http_get")
+
+        with patch("collector.poll.http_get", forbidden), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                main(
+                    [
+                        "--targets",
+                        str(self.targets),
+                        "--user-agent-contact",
+                        CONTACT,
+                        "--out",
+                        str(self.out / "polls"),
+                        "--enrich",
+                    ]
+                )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertFalse((self.out / "polls").exists())
+
+    def test_enriched_dry_run_prints_planned_urls(self) -> None:
+        self.targets.write_text(f"models:trending\nmodels:newest\nmodels/{REPO}\n", encoding="utf-8")
+        stdout = io.StringIO()
+
+        def forbidden(*_args: object, **_kwargs: object) -> HttpResponse:
+            raise AssertionError("dry run called http_get")
+
+        with patch("collector.poll.http_get", forbidden), patch("sys.stdout", stdout):
+            main(
+                [
+                    "--targets",
+                    str(self.targets),
+                    "--user-agent-contact",
+                    CONTACT,
+                    "--out",
+                    str(self.out / "polls"),
+                    "--dry-run",
+                    "--enrich",
+                ]
+            )
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("expand[]=gated", lines[0])
+        self.assertNotIn("siblings", lines[1])
+        self.assertIn("expand[]=siblings", lines[2])
+        self.assertFalse((self.out / "polls").exists())
+
+    def test_enriched_detail_response_parses_and_keeps_raw_fields(self) -> None:
+        self.targets.write_text(f"models/{REPO}\n", encoding="utf-8")
+        body = api_item(
+            tags=["example-lib", "base_model:finetune:synthetic-org/base-0001"],
+            gated="manual",
+            siblings=[{"rfilename": "README.md"}, {"rfilename": "sub/weights.safetensors"}],
+        )
+        fetch = FakeFetch([ok(body)])
+        timer = FakeTime()
+        code = run(
+            load_targets(self.targets),
+            user_agent=user_agent_for(CONTACT),
+            out_dir=self.out / "polls",
+            dry_run=False,
+            limit=100,
+            min_interval_s=1.0,
+            fetch=fetch,
+            sleep=timer.sleep,
+            monotonic=timer.monotonic,
+            clock=lambda: FIXED,
+            stdout=io.StringIO(),
+            enrich=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(fetch.urls), 1)
+        self.assertIn("expand[]=siblings", fetch.urls[0])
+        rows = snapshot_files(self.out / "polls")[0].read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(set(json.loads(rows[0])), set(SNAPSHOT_COLUMNS))
+        entry = raw_log(self.out / "polls")[0]
+        kept = json.loads((self.out / "polls" / "raw-20261127T063400Z" / str(entry["body"])).read_bytes())
+        self.assertEqual(kept["gated"], "manual")
+        self.assertEqual(len(kept["siblings"]), 2)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ Target ids, one per line:
 
 --user-agent-contact is required. An empty value refuses to run.
 --dry-run prints the planned GET requests and does not call the network.
+--enrich adds tags and gated to model lists, and tags, gated and siblings
+(file names, a metadata field) to model details (EVIDENCE E53). Models only.
 Live runs wait at least one second between requests, wait out a low RateLimit
 remainder, and on HTTP 429 back off and stop without writing a partial file.
 Every response is saved as it arrives, with its status and headers, under
@@ -50,7 +52,7 @@ LOW_REMAINING = 50
 WINDOW_S = 300
 MAX_BODY = 2_000_000
 DEFAULT_LIMIT = 100
-CALL_BUDGET = 48  # 24 in HANDOFF section 5; raised once to 48 by the maintainer (EVIDENCE E49)
+CALL_BUDGET = 62  # 24 in HANDOFF section 5; 48 by the maintainer (E49); 62 for the E51 enrichment (E53)
 STOP_FILE = "STOP-429"
 USER_AGENT_PRODUCT = "hub-signal-integrity-study/0.1"
 
@@ -93,7 +95,18 @@ DATASET_EXPAND: tuple[str, ...] = (
     "createdAt",
     "lastModified",
 )
-ALLOWED_EXPAND = frozenset(MODEL_EXPAND) | frozenset(DATASET_EXPAND)
+# --enrich only (EVIDENCE E53). Valid model expand values per huggingface_hub
+# ExpandModelProperty_T (E04). siblings lists file names from the detail
+# endpoint: metadata, not a file request. It is refused on a list URL.
+MODEL_ENRICH_LIST_EXPAND: tuple[str, ...] = MODEL_EXPAND + ("tags", "gated")
+MODEL_ENRICH_ITEM_EXPAND: tuple[str, ...] = MODEL_EXPAND + ("tags", "gated", "siblings")
+ITEM_ONLY_EXPAND = frozenset({"siblings"})
+ALLOWED_EXPAND = (
+    frozenset(MODEL_EXPAND)
+    | frozenset(DATASET_EXPAND)
+    | frozenset(MODEL_ENRICH_LIST_EXPAND)
+    | frozenset(MODEL_ENRICH_ITEM_EXPAND)
+)
 ALLOWED_QUERY_KEYS = frozenset({"sort", "direction", "limit", "expand[]"})
 FORBIDDEN_SEGMENTS = frozenset({"resolve", "blob", "raw", "tree", "likers", "users"})
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
@@ -265,10 +278,14 @@ def repo_type_name(kind: RepoKind) -> RepoType:
     assert_never(kind)
 
 
-def expand_for(kind: RepoKind) -> tuple[str, ...]:
+def expand_for(kind: RepoKind, *, item: bool = False, enrich: bool = False) -> tuple[str, ...]:
     if kind == "models":
-        return MODEL_EXPAND
+        if not enrich:
+            return MODEL_EXPAND
+        return MODEL_ENRICH_ITEM_EXPAND if item else MODEL_ENRICH_LIST_EXPAND
     if kind == "datasets":
+        if enrich:
+            raise ValueError("--enrich is defined for models only")
         return DATASET_EXPAND
     assert_never(kind)
 
@@ -316,20 +333,22 @@ def assert_metadata_url(url: str) -> None:
             raise UrlRefused(url)
         if key == "expand[]" and value not in ALLOWED_EXPAND:
             raise UrlRefused(url)
+        if key == "expand[]" and value in ITEM_ONLY_EXPAND and not item_path:
+            raise UrlRefused(url)
 
 
-def build_url(target: Target, limit: int) -> str:
+def build_url(target: Target, limit: int, *, enrich: bool = False) -> str:
     if isinstance(target, ListTarget):
         pairs: list[tuple[str, str]] = [
             ("sort", sort_param(target.sort)),
             ("direction", "-1"),
             ("limit", str(limit)),
         ]
-        pairs.extend(("expand[]", key) for key in expand_for(target.kind))
+        pairs.extend(("expand[]", key) for key in expand_for(target.kind, enrich=enrich))
         url = f"{API_ORIGIN}/api/{target.kind}?{_query(pairs)}"
     elif isinstance(target, ItemTarget):
         namespace, name = target.repo_id.split("/", 1)
-        pairs = [("expand[]", key) for key in expand_for(target.kind)]
+        pairs = [("expand[]", key) for key in expand_for(target.kind, item=True, enrich=enrich)]
         url = (
             f"{API_ORIGIN}/api/{target.kind}/{quote(namespace, safe='')}/"
             f"{quote(name, safe='')}?{_query(pairs)}"
@@ -876,8 +895,9 @@ def run(
     clock: Callable[[], datetime],
     stdout: TextIO,
     call_budget: int = CALL_BUDGET,
+    enrich: bool = False,
 ) -> int:
-    urls = [build_url(target, limit) for target in targets]
+    urls = [build_url(target, limit, enrich=enrich) for target in targets]
     used = calls_used(out_dir)
     if used + len(urls) > call_budget:
         print(f"refusing to run: call budget {call_budget}, {used} used, this poll needs {len(urls)}", file=sys.stderr)
@@ -948,6 +968,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="Print planned GET requests and exit.")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="Page size, from 1 to 100.")
     parser.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S, help="Seconds between requests.")
+    parser.add_argument(
+        "--enrich",
+        action="store_true",
+        help="Models only: add tags and gated to lists, tags, gated and siblings to details (E53).",
+    )
     parser.add_argument("--check-jsonl", type=Path, help="Validate a JSON lines file and exit.")
     return parser
 
@@ -956,7 +981,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(None if argv is None else list(argv))
     if args.check_jsonl is not None:
-        if args.targets is not None or args.dry_run:
+        if args.targets is not None or args.dry_run or args.enrich:
             die(2, "--check-jsonl does not take poll flags")
         try:
             count = validate_jsonl_file(args.check_jsonl)
@@ -980,6 +1005,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         die(2, str(exc))
     if not targets:
         die(2, "target file has no ids")
+    if args.enrich and any(target.kind != "models" for target in targets):
+        die(2, "refusing to run: --enrich is defined for models only")
     code = run(
         targets,
         user_agent=user_agent,
@@ -992,6 +1019,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         monotonic=time.monotonic,
         clock=lambda: datetime.now(timezone.utc),
         stdout=sys.stdout,
+        enrich=args.enrich,
     )
     if code != 0:
         raise SystemExit(code)
