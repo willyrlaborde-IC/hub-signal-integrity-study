@@ -60,6 +60,10 @@ Without `CLICKHOUSE_BIN` or a `clickhouse` on `PATH`, those tests skip. E38 reco
 
 The code uses `typing.assert_never`, so it needs Python 3.11 or later. E43 ran the suite on Python 3.11.18, where it passed, and on 3.10.22, where it failed to import. CI uses Python 3.12. E40 ran on Python 3.13.5.
 
+## Prose lint
+
+[`.github/workflows/prose.yml`](.github/workflows/prose.yml) runs `tools/unslop_lint.py` on every pull request that changes a Markdown file. The script checks the lines the pull request adds against the rules of the pstack `unslop` skill that a regular expression can decide: AI vocabulary, dashes used as punctuation, curly quotes, emoji, filler and a few stock phrases. It prints each match with its file, line and rule number, and fails the job if there is one. Text in backticks and in code blocks is not checked. Lines that were already there are not checked either, so `EVIDENCE.md` stays append-only. Run it locally with `python3 tools/unslop_lint.py --diff main` or on whole files with `python3 tools/unslop_lint.py README.md`.
+
 ## Local CI
 
 When GitHub Actions cannot run, `tools/ci-local.sh` runs the jobs of both workflows on a machine with Docker and the same pins: `python:3.12-slim` for the collector job, and for the SQL job the digest-pinned `clickhouse-server` image plus the release tarball checked against `CLICKHOUSE_TGZ_SHA256`. It prints pass or fail and a log path per job, and exits non-zero if a job failed. `POST_STATUS=1` also sets a `local-ci/<job>` commit status through `gh`, when the token allows it. It runs both jobs regardless of the path filters. E42 records a run.
