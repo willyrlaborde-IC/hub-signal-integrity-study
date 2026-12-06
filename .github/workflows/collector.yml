@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - 'collector/**'
+      - 'analysis/**'
       - 'tests/**'
       - '.github/workflows/collector.yml'
   pull_request:
     paths:
       - 'collector/**'
+      - 'analysis/**'
       - 'tests/**'
       - '.github/workflows/collector.yml'
   workflow_dispatch:

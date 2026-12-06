@@ -173,7 +173,12 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
 
 
 def main() -> None:
-    for m, k, v in sorted(measures(load(sys.argv[1]))):
+    rows = load(sys.argv[1])
+    polls = len({r["t"] for r in rows})
+    if polls < 2:
+        # M1, M2 and M5 compare consecutive polls; one snapshot has no interval.
+        sys.exit(f"need at least 2 snapshots, found {polls} in {sys.argv[1]}")
+    for m, k, v in sorted(measures(rows)):
         print(json.dumps({"m": m, "k": k, "v": round(float(v), 4)}))
 
 

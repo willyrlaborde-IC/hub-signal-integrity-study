@@ -31,11 +31,19 @@ SEED = 51
 
 def h1(data: Data, likes_min=50, dl_max=50, margin_h=24):
     """Trending repos with many likes and almost no downloads, controlled for the download lag."""
-    last_refresh = download_refreshes(data)[-1]
+    refreshes = download_refreshes(data)
     trending = [r for r in data.repos.values() if r.trending]
+    if not refreshes:
+        # Without an observed batch refresh the download lag cannot be controlled
+        # for, so H1 judges nothing rather than flag every young repo.
+        return {"trending_repos": len(trending), "last_download_refresh": None,
+                "skipped": "no download refresh observed in the window"}, []
+    last_refresh = refreshes[-1]
 
     def flagged(lmin, dmax, margin):
-        eligible = [r for r in trending if r.created < last_refresh - margin * 3600]
+        # A repo whose last download count is unknown cannot be judged on downloads.
+        eligible = [r for r in trending
+                    if r.created < last_refresh - margin * 3600 and r.obs[-1].downloads is not None]
         hits = [r for r in eligible if r.obs[-1].likes >= lmin and r.obs[-1].downloads < dmax]
         return eligible, hits
 
@@ -97,6 +105,8 @@ def densest_window(created: list[float], window_s: float) -> tuple[int, int]:
 
 def h2(data: Data, k=5, window_min=10, modal_variant=0.8, name_variant=0.4, modal_hetero=0.6):
     new = [r for r in data.repos.values() if r.newest]
+    if not new:
+        return {"new_repos": 0, "skipped": "no repo seen in the newest list"}, []
     by = defaultdict(list)
     for r in new:
         by[r.author].append(r)
@@ -177,7 +187,10 @@ def h3(data: Data, mult=5, floor=5, m=3, max_gap_h=3, draws=200, rng=None):
     for rp, i, a, b in pairs(data):
         if a.rank is not None and b.rank is not None and i in ivs:
             rate[rp.key][i] = (b.likes - a.likes) / gap[i]
-    keys = sorted(k for k, v in rate.items() if len(v) == len(ivs))
+    # Order by the real repo id, not the salted hash: the row order feeds the
+    # seeded null, so a salted order made p depend on the private salt.
+    # The ids stay in memory and are never printed.
+    keys = sorted((k for k, v in rate.items() if len(v) == len(ivs)), key=lambda k: data.names[k])
 
     def matrix(mu, fl):
         rows = []
@@ -199,6 +212,9 @@ def h3(data: Data, mult=5, floor=5, m=3, max_gap_h=3, draws=200, rng=None):
             "repos_in_pairs": len({i for p in obs for i in p}),
         }
 
+    if len(keys) < 2 or not ivs:
+        return {"repos_in_trending_at_every_interval": len(keys), "intervals": len(ivs),
+                "skipped": "needs two repos in trending at every interval"}, []
     authors = [data.repos[k].author for k in keys]
     sens = [test(mu, fl, mm)[2] for mu, fl, mm in ((3, 5, 3), (3, 5, 4), (5, 5, 4))]
     rows, obs, main = test(mult, floor, m)
@@ -222,6 +238,8 @@ def fit_slope(xs, ys):
     """Least squares y = a + b x."""
     mx, my = st.mean(xs), st.mean(ys)
     sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        raise ValueError("every x is the same: no slope to fit")
     b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
     return my - b * mx, b
 
@@ -241,14 +259,22 @@ def h4(data: Data, young_days=3, z=5, min_abs=10, max_gap_h=3):
     for lo, hi, label in ((0, 3, "0-3d"), (3, 7, "3-7d"), (7, 30, "7-30d"), (30, 1e9, "30d+")):
         sub = [(b.likes - a.likes, b.score - a.score) for rp, i, a, b in pp if lo <= (a.t - rp.created) / 86400 < hi]
         big = [y / x for x, y in sub if x >= 5]
-        by_age[label] = {"pairs": len(sub), "corr_dlikes_dscore": round(corr(*zip(*sub)), 2),
+        # An empty age band is a legitimate result (e.g. no young repo in trending).
+        by_age[label] = {"pairs": len(sub), "corr_dlikes_dscore": round(corr(*zip(*sub)), 2) if len(sub) >= 2 else None,
                          "median_dscore_per_like_when_dlikes_ge5": round(st.median(big), 2) if len(big) >= MIN_GROUP else None}
     young = [(rp, i, a, b) for rp, i, a, b in pp if (a.t - rp.created) / 86400 < young_days]
     xs = [b.likes - a.likes for *_, a, b in young]
     ys = [b.score - a.score for *_, a, b in young]
+    if len(young) < MIN_GROUP:
+        return {"by_age": by_age, "gap_rule": f"intervals of at most {max_gap_h} h",
+                "young_pairs": len(young), "skipped": f"fewer than {MIN_GROUP} young pairs to fit"}, []
     keep = list(range(len(xs)))
     for _ in range(3):  # refit on inliers
-        a0, b0 = fit_slope([xs[k] for k in keep], [ys[k] for k in keep])
+        try:
+            a0, b0 = fit_slope([xs[k] for k in keep], [ys[k] for k in keep])
+        except ValueError as exc:
+            return {"by_age": by_age, "gap_rule": f"intervals of at most {max_gap_h} h",
+                    "young_pairs": len(young), "skipped": str(exc)}, []
         res = [y - (a0 + b0 * x) for x, y in zip(xs, ys)]
         med = st.median(res)
         mad = 1.4826 * st.median(abs(r - med) for r in res)
@@ -278,11 +304,39 @@ def h4(data: Data, young_days=3, z=5, min_abs=10, max_gap_h=3):
 
 # ---------------------------------------------------------------- main
 
+REVIEW_HEADER = ["hypothesis", "why", "repo_hash", "repo_id", "url", "legit_explanation(yes/no/unsure)", "note"]
+
+
+def read_verdicts(path: str) -> dict[tuple[str, str], tuple[str, str]]:
+    """Verdicts and notes already written by the maintainer, by (repo_hash, hypothesis).
+
+    A rerun must keep them: the review list is the only place they live."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    if not rows or rows[0] != REVIEW_HEADER:
+        raise SystemExit(f"refusing to rewrite {path}: unexpected header")
+    out = {}
+    for r in rows[1:]:
+        hyp, _why, key, _rid, _url, verdict, note = r
+        if verdict or note:
+            out[(key, hyp)] = (verdict, note)
+    return out
+
+
+MIN_POLLS = 2  # every hypothesis works on intervals between polls
+
+
+
 
 def main(argv: list[str]) -> int:
     polls = argv[1] if len(argv) > 1 else "data/polls"
     outdir = argv[2] if len(argv) > 2 else "data/hunt"
     data = load(polls, load_salt(os.path.join(outdir, "salt")))
+    if len(data.polls) < MIN_POLLS:
+        print(f"need at least {MIN_POLLS} snapshots, found {len(data.polls)} in {polls}", file=sys.stderr)
+        return 2
     results, flags = {}, []
     for name, fn in (("H1", h1), ("H2", h2), ("H3", h3), ("H4", h4)):
         res, fl = fn(data)
@@ -295,13 +349,24 @@ def main(argv: list[str]) -> int:
         w.writerow(["repo_hash", "hypothesis", "why"])
         w.writerows(flags)
     review = os.path.join(outdir, "review-list.csv")
-    with open(review, "w", newline="", encoding="utf-8") as fh:
+    kept = read_verdicts(review)
+    flagged = {(key, hyp) for key, hyp, _why in flags}
+    lost = sorted(set(kept) - flagged)
+    if lost:
+        print(f"refusing to rewrite {review}: {len(lost)} reviewed row(s) are no longer flagged. "
+              "Move the file aside to start a new review.", file=sys.stderr)
+        return 1
+    tmp = review + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["hypothesis", "why", "repo_hash", "repo_id", "url", "legit_explanation(yes/no/unsure)", "note"])
+        w.writerow(REVIEW_HEADER)
         for key, hyp, why in sorted(flags, key=lambda f: (f[1], f[2])):
             rid = data.names[key]
-            w.writerow([hyp, why, key, rid, f"https://huggingface.co/{rid}", "", ""])
-    os.chmod(review, 0o600)
+            verdict, note = kept.get((key, hyp), ("", ""))
+            w.writerow([hyp, why, key, rid, f"https://huggingface.co/{rid}", verdict, note])
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, review)
     results["flags_by_hypothesis"] = dict(Counter(f[1] for f in flags))
     json.dump(results, sys.stdout, indent=1)
     print()
