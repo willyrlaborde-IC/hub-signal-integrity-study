@@ -1,11 +1,11 @@
--- M1–M5 du doc « Axes de travail », en agrégats uniquement (aucun repo_id ni auteur en sortie).
--- Exécution : depuis le dossier des snapshots, `clickhouse local --multiquery < measures.sql`.
--- Sortie : une ligne JSON par valeur {"m","k","v"} ; v arrondi à 4 décimales.
--- Choix communs avec measures.py, pour que les deux sorties soient comparables à l'identique :
---   * médianes et quantiles exacts, interpolation linéaire (quantileExactInclusive) ;
---   * « paire » = le même repo (repo_type, hub_oid) dans deux polls globaux consécutifs ;
---   * âges en secondes écoulées, sauf M3b qui garde age_h de la vue hub.deltas (heures franchies) ;
---   * tout groupe de moins de 10 repos est retiré.
+-- M1–M5, aggregates only (no repo_id or author in the output).
+-- Run from the snapshots folder: `clickhouse local --multiquery < measures.sql`.
+-- Output: one JSON line per value {"m","k","v"}; v rounded to 4 decimals.
+-- Choices shared with measures.py, so that the two outputs compare value for value:
+--   * exact medians and quantiles, linear interpolation (quantileExactInclusive);
+--   * a "pair" is the same repo (repo_type, hub_oid) in two consecutive global polls;
+--   * ages in elapsed seconds, except M3b, which keeps age_h from the hub.deltas view (hour boundaries crossed);
+--   * any group of fewer than 10 repos is dropped.
 
 DROP DATABASE IF EXISTS hub SYNC;
 CREATE DATABASE hub;
@@ -68,7 +68,7 @@ FROM (SELECT s.*, p.idx FROM hub.snapshots AS s INNER JOIN polls AS p USING (pol
 INNER JOIN (SELECT s.*, p.idx FROM hub.snapshots AS s INNER JOIN polls AS p USING (polled_at)) AS b
     ON a.repo_type = b.repo_type AND a.hub_oid = b.hub_oid AND b.idx = a.idx + 1;
 
--- M1 : part des paires où chaque compteur a changé, par intervalle entre polls.
+-- M1: share of pairs in which each counter changed, by gap between polls.
 SELECT 'M1' AS m, concat(gap, '|', k) AS k, round(v, 4) AS v FROM (
     SELECT gap, count() AS n,
            [('pairs', toFloat64(n)), ('likes', avg(ch_likes)), ('downloads', avg(ch_downloads)),
@@ -77,7 +77,7 @@ SELECT 'M1' AS m, concat(gap, '|', k) AS k, round(v, 4) AS v FROM (
 ) ARRAY JOIN kv.1 AS k, kv.2 AS v
 ORDER BY k FORMAT JSONEachRow;
 
--- M2 : part du top 100 trending créée il y a moins de 7 jours ; nouveaux entrants entre polls.
+-- M2: share of the trending top 100 created less than 7 days ago; new entrants between polls.
 WITH per_poll AS (
     SELECT polled_at, count() AS n_top,
            countIf(dateDiff('second', created_at, polled_at) < 168 * 3600) / n_top AS recent_share
@@ -103,7 +103,7 @@ SELECT 'M2' AS m, k, round(v, 4) AS v FROM (
 ) ARRAY JOIN kv.1 AS k, kv.2 AS v
 ORDER BY k FORMAT JSONEachRow;
 
--- M3a : vitesse de likes depuis la création (dernier poll de chaque repo), p50/p90/p99 par tranche d'âge.
+-- M3a: likes per hour since creation (each repo's last poll), p50/p90/p99 by age bucket.
 WITH last AS (
     SELECT repo_type, hub_oid,
            argMax(likes, polled_at) AS likes_last,
@@ -122,7 +122,7 @@ SELECT 'M3a' AS m, concat(bucket, '|', k) AS k, round(v, 4) AS v FROM (
 ) ARRAY JOIN kv.1 AS k, kv.2 AS v
 ORDER BY k FORMAT JSONEachRow;
 
--- M3b : logique de 12a (pairs par jour, pipeline_tag et tranche d'âge), en comptage : repos notés, z robuste > 5.
+-- M3b: the logic of query 12a (peers by day, pipeline_tag and age bucket), as counts: repos scored, robust z > 5.
 WITH
     per_repo AS (
         SELECT toDate(polled_at) AS day, repo_type, repo_id,
@@ -168,7 +168,7 @@ SELECT 'M3b' AS m, concat(toString(day), '|', k) AS k, round(v, 4) AS v FROM (
 ) ARRAY JOIN kv.1 AS k, kv.2 AS v
 ORDER BY k FORMAT JSONEachRow;
 
--- M4 : flux de création, sur chaque poll de la liste « newest » : n / écart entre createdAt min et max.
+-- M4: creation rate, on each poll of the "newest" list: n / span between min and max createdAt.
 WITH per_poll AS (
     SELECT polled_at, count() AS n,
            dateDiff('millisecond', min(created_at), max(created_at)) / 1000 AS span_s,
@@ -182,7 +182,7 @@ SELECT 'M4' AS m, k, round(v, 4) AS v FROM (
 ) ARRAY JOIN kv.1 AS k, kv.2 AS v
 ORDER BY k FORMAT JSONEachRow;
 
--- M5 : qualité des données publiques.
+-- M5: quality of the public data.
 SELECT 'M5' AS m, k, round(v, 4) AS v FROM (
     SELECT [('dlat_pairs', toFloat64((SELECT countIf(dlat_both) FROM pairs))),
             ('dlat_negative', toFloat64((SELECT countIf(dlat_both AND dlat_down) FROM pairs))),

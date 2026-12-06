@@ -1,8 +1,8 @@
-"""Jeu synthétique pour le benchmark : python3 scale.py <src> <dst> <k>.
+"""Synthetic data set for the benchmark: python3 scale.py <src> <dst> <k>.
 
-Chaque repo réel est cloné k fois sous un nouvel hub_oid et un nouveau repo_id ; les valeurs et les horaires
-ne changent pas. Les parts, médianes et quantiles restent donc ceux du jeu réel, et les comptes sont multipliés par k.
-Les données générées restent locales, comme data/.
+Each real repo is cloned k times under a new hub_oid and a new repo_id; values and timestamps
+do not change. Shares, medians and quantiles therefore stay those of the real set, and counts are multiplied by k.
+The generated data stays local, like data/.
 """
 import glob
 import json

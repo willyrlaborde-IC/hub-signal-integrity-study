@@ -1,7 +1,7 @@
-"""M1–M5 en Python pur (stdlib), même sémantique que measures.sql.
+"""M1–M5 in pure Python (standard library only), with the same semantics as measures.sql.
 
-Usage : python3 measures.py <dossier des snapshots>  → une ligne JSON {"m","k","v"} par valeur, sur stdout.
-Agrégats uniquement : aucun repo_id ni auteur ne sort.
+Usage: python3 measures.py <snapshots folder>  → one JSON line {"m","k","v"} per value, on stdout.
+Aggregates only: no repo_id or author is printed.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def ts(s: str) -> float:
 
 
 def q_inclusive(values: list[float], level: float) -> float:
-    """quantileExactInclusive : interpolation linéaire sur la position level * (n - 1)."""
+    """quantileExactInclusive: linear interpolation at position level * (n - 1)."""
     xs = sorted(values)
     pos = level * (len(xs) - 1)
     lo = int(pos)
@@ -53,7 +53,7 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
     idx = {t: i + 1 for i, t in enumerate(times)}
     by_key = {(r["repo_type"], r["hub_oid"], idx[r["t"]]): r for r in rows}
 
-    # Paires : même repo dans deux polls globaux consécutifs.
+    # Pairs: the same repo in two consecutive global polls.
     pairs = []
     for (rt, oid, i), a in by_key.items():
         b = by_key.get((rt, oid, i + 1))
@@ -91,7 +91,7 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
             ("M2", "recent_share_max", max(shares)), ("M2", "entrants_total", entrants),
             ("M2", "entrants_per_day", entrants / hours * 24)]
 
-    # M3a : dernier poll de chaque repo.
+    # M3a: each repo's last poll.
     last: dict[tuple, dict] = {}
     for r in rows:
         k = (r["repo_type"], r["hub_oid"])
@@ -110,7 +110,7 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
         for name, lvl in (("p50", 0.5), ("p90", 0.9), ("p99", 0.99)):
             out.append(("M3a", f"{b}|{name}", q_inclusive(vs, lvl)))
 
-    # M3b : vue hub.deltas (précédente apparition du repo), puis logique de 12a en comptage.
+    # M3b: hub.deltas view (the repo's previous appearance), then the logic of query 12a, as counts.
     series: dict[tuple, list] = defaultdict(list)
     for r in rows:
         series[(r["repo_type"], r["hub_oid"])].append(r)

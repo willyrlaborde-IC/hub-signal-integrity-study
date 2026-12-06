@@ -181,6 +181,8 @@ class PollTests(unittest.TestCase):
                     "--user-agent-contact",
                     CONTACT,
                     "--dry-run",
+                    "--out",
+                    str(self.out / "polls"),
                 ]
             )
         lines = self.stdout.getvalue().splitlines()

@@ -506,3 +506,9 @@ Times below are UTC from `date -u`. No request was sent to `https://huggingface.
 - M5: 1 negative `downloadsAllTime` delta in 2,280 pairs (same as E48); 84% of rows for repos under 48 h old have `trendingScore` 0 or null; no `createdAt` on the floor value.
 - Consequence for detection: a download count read from the public list API can be up to a day old, so it cannot time a burst to the hour; likes and `trendingScore` move within the hour and are the usable short-latency signals.
 - Tests after the run: from the repo root, 69 tests, 1 error, 19 skipped. The error is `test_example_dry_run_prints_two_model_lists`: it runs the CLI with the default `--out data/polls`, which now holds 48 spent calls, so the budget check (which comes before the dry-run branch) exits 4. With the budget at 24 it fails the same way. Run from a folder with no `data/polls` (`PYTHONPATH=<repo> python -m unittest discover -s <repo>/tests`), 69 tests, OK, 19 skipped. The test depends on the local data folder; not changed here.
+
+## E50. Dry-run test isolated from the local data folder; status lines updated (not an API call)
+
+- `test_example_dry_run_prints_two_model_lists` now passes `--out` pointing into its own temporary folder, so it no longer reads the ledger in `./data/polls` (E49 found it failing from the repo root once 48 calls were spent). No change to `collector/poll.py`.
+- README "Running a poll" no longer says no live poll has run: it points to E45 to E49 and to the `analysis/` scripts. REPORT.md keeps its dated status line and adds a dated update that the pilot has since run; the report text itself was not revised.
+- The comments and printed labels of the `analysis/` scripts (E48) were in French; they are now in English, like the rest of the repo. No query or computation changed: rerun on the 24 snapshots, `measures.sql` and `measures.py` still agree on all 52 values, and both match the E49 output. Tests from the repo root: 69 tests, OK, 19 skipped.
