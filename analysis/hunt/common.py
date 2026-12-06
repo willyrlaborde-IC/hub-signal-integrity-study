@@ -6,14 +6,16 @@ thing: writing the local review list. Nothing in this package prints it.
 """
 from __future__ import annotations
 
-import glob
 import hashlib
-import json
 import os
 import secrets
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from window import Window, read  # noqa: E402
 
 MIN_GROUP = 10  # published counts and shares only on groups of at least 10 repos
 
@@ -77,35 +79,33 @@ class Data:
     names: dict[str, str]  # hashed key -> real repo_id, for the local review list only
 
 
-def load(folder: str, salt: bytes) -> Data:
+def load(folder: str, salt: bytes, window: Window) -> Data:
+    """The list polls of `folder` inside `window` (see analysis/window.py), never the whole folder."""
     h = hasher(salt)
     repos: dict[str, Repo] = {}
     names: dict[str, str] = {}
     per_poll: dict[tuple[str, float], Obs] = {}
     polls: set[float] = set()
-    for path in sorted(glob.glob(os.path.join(folder, "snapshots-*.jsonl"))):
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                r = json.loads(line)
-                key = h(r["repo_type"] + "/" + r["repo_id"])
-                names[key] = r["repo_id"]
-                t = ts(r["polled_at"])
-                polls.add(t)
-                if key not in repos:
-                    repos[key] = Repo(
-                        key=key,
-                        author=h("author/" + (r.get("author") or "")),
-                        created=ts(r["created_at"]),
-                        pipeline=r.get("pipeline_tag") or "",
-                        library=r.get("library_name") or "",
-                    )
-                o = per_poll.get((key, t))
-                if o is None:
-                    per_poll[(key, t)] = Obs(t, r["likes"], r["downloads"], r["trending_score"] or 0.0,
-                                             r["trending_rank"], bool(r["in_newest"]))
-                else:  # same repo in both lists of one poll: merge the list flags
-                    o.rank = o.rank if o.rank is not None else r["trending_rank"]
-                    o.in_newest = o.in_newest or bool(r["in_newest"])
+    for r in read(folder, window):
+        key = h(r["repo_type"] + "/" + r["repo_id"])
+        names[key] = r["repo_id"]
+        t = ts(r["polled_at"])
+        polls.add(t)
+        if key not in repos:
+            repos[key] = Repo(
+                key=key,
+                author=h("author/" + (r.get("author") or "")),
+                created=ts(r["created_at"]),
+                pipeline=r.get("pipeline_tag") or "",
+                library=r.get("library_name") or "",
+            )
+        o = per_poll.get((key, t))
+        if o is None:
+            per_poll[(key, t)] = Obs(t, r["likes"], r["downloads"], r["trending_score"] or 0.0,
+                                     r["trending_rank"], bool(r["in_newest"]))
+        else:  # same repo in both lists of one poll: merge the list flags
+            o.rank = o.rank if o.rank is not None else r["trending_rank"]
+            o.in_newest = o.in_newest or bool(r["in_newest"])
     for (key, _t), o in per_poll.items():
         repos[key].obs.append(o)
     for rp in repos.values():
