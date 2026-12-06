@@ -1,10 +1,12 @@
 """analysis/hunt/x07.py (E57): score shapes, verdicts, and reading tagged polls. Synthetic data only."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +84,16 @@ class TableTests(unittest.TestCase):
         more = x07.carried(str(self.d), known, min(o.t for o in obs))
         self.assertEqual(sorted({o.repo for o in more}), ["c/y-heretic"])  # f/w changed since: not carried
         self.assertEqual(x07.table(obs + more)["groups"]["name only"], {"on": 1})
+
+    def test_since_drops_earlier_tagged_polls(self):
+        write_poll(self.d, "1", "Sun, 06 Dec 2026 16:00:00 GMT", [item("a/x-uncensored", 9.1, ["uncensored"])])
+        write_poll(self.d, "2", "Mon, 07 Dec 2026 03:00:00 GMT",
+                   [item("a/x-uncensored", 12.0, ["uncensored"], created="2026-12-06T12:00:00Z")])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(x07.main(["x07.py", str(self.d), "--since=2026-12-07T03:00Z"]), 0)
+        report = json.loads(out.getvalue())["tags_in_poll"]
+        self.assertEqual((report["values"], report["groups"]["tag+name"]), (1, {"undetermined": 1}))
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ LOW_REMAINING = 50
 WINDOW_S = 300
 MAX_BODY = 2_000_000
 DEFAULT_LIMIT = 100
-CALL_BUDGET = 62  # 24 in HANDOFF section 5; 48 by the maintainer (E49); 62 for the E51 enrichment (E53)
+CALL_BUDGET = 98  # 24 in HANDOFF section 5; 48 by the maintainer (E49); 62 for the E51 enrichment (E53); 98 for block C (E61)
 STOP_FILE = "STOP-429"
 USER_AGENT_PRODUCT = "hub-signal-integrity-study/0.1"
 

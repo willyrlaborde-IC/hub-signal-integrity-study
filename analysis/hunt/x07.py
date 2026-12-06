@@ -1,6 +1,8 @@
 """Tag or name: which one triggers the x0.7 trendingScore factor (protocol in x07-protocol.md, E57).
 
-Usage: python analysis/hunt/x07.py [data/polls]
+Usage: python analysis/hunt/x07.py [data/polls] [--since=2026-12-07T03:00]
+--since=<ISO time, UTC> keeps only the tagged polls from that time on (the protocol counts polls made
+after it was written, so block C is read without the E54 poll).
 Reads the raw trending-list responses that carry `tags` (polls made with --enrich), and, with
 --carry-back, the earlier snapshots of the same repos whose lastModified is unchanged.
 Prints one JSON object of counts per group. No repo id or author is printed.
@@ -136,6 +138,9 @@ def main(argv: list[str]) -> int:
     args = [a for a in argv[1:] if not a.startswith("--")]
     folder = args[0] if args else "data/polls"
     obs, known = tagged_polls(folder)
+    start = next((a.split("=", 1)[1] for a in argv if a.startswith("--since=")), None)
+    if start:
+        obs = [o for o in obs if o.t >= ts(start)]
     if not obs:
         print(json.dumps({"error": "no trending-list response with tags in " + folder}))
         return 1
