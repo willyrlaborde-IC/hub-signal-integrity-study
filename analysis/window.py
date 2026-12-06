@@ -4,7 +4,7 @@ The collector's output folder is its call ledger: the budget, the lock and the
 STOP-429 latch are all per folder, so every run of the study writes into the same
 folder, pilot polls and later enrichment calls alike. A folder is therefore not a
 study window, and an analysis that read "every snapshot file in the folder" changed
-its results each time a later call was made (the E53 files moved 15 reviewed E51
+its results each time a later call was made (two later enrichment files moved 15 reviewed E51
 flags). The window is a parameter of the study instead, versioned here, and the
 analyses read only the list polls inside it.
 """

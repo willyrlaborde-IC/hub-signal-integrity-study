@@ -173,7 +173,7 @@ class HuntMainTests(unittest.TestCase):
         self.assertEqual(run_hunt(self.polls, self.out)[0], 0)
 
     def add_later_calls(self):
-        """What E53 did to data/polls: a list poll 9 h after the pilot, in which the H1 flag
+        """What a later enrichment run did to data/polls: a list poll 9 h after the pilot, in which the H1 flag
         has gained downloads, then a detail file (rows in no list), in the same folder."""
         later = [row(f"synthetic-org/widget-{n:02d}", "2026-12-06 15:59:23", likes=5, downloads=300,
                      rank=n + 1, created="2026-11-01 00:00:00.000") for n in range(11)]

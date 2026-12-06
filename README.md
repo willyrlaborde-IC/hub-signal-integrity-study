@@ -81,7 +81,7 @@ The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E
 
 ## Study window
 
-The output folder is the collector's call ledger: the budget, the lock and the `STOP-429` latch all count per folder, so every run goes into the same `data/polls`, later calls included. The E53 enrichment added a 200-row list poll 9 h after the pilot and a 12-row detail file there. The analyses used to read every snapshot file in the folder, so those two files changed the hunt's results: 15 of the 58 reviewed rows of the E51 review list were no longer flagged, and the hunt refused to rewrite the list.
+The output folder is the collector's call ledger: the budget, the lock and the `STOP-429` latch all count per folder, so every run goes into the same `data/polls`, later calls included. On 6 Dec 2026 a later enrichment run added a 200-row list poll 9 h after the pilot and a 12-row detail file there. The analyses used to read every snapshot file in the folder, so those two files changed the hunt's results: 15 of the 58 reviewed rows of the E51 review list were no longer flagged, and the hunt refused to rewrite the list.
 
 The fault was in the analyses, not the folder: they took "the files in the folder" as the study window. A folder is a budget unit, and moving later calls to another folder would have split the ledger. The window is now a parameter of the study, versioned in [`analysis/window.py`](analysis/window.py):
 
