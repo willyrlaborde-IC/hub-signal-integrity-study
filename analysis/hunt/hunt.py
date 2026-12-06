@@ -1,7 +1,10 @@
 """E51 bounded threat hunt on the pilot snapshots (no API call).
 
 Usage (from the repo root, Python >= 3.11, standard library only):
-    python analysis/hunt/hunt.py [data/polls] [data/hunt]
+    python analysis/hunt/hunt.py [data/polls] [data/hunt] [--window pilot|all|START..END]
+
+Reads only the list polls inside the study window (analysis/window.py), by default the
+24 pilot polls, whatever else the collector has since written to the folder.
 
 Prints aggregate results as JSON on stdout. Writes, in the git-ignored output folder:
   - salt              random salt for the hashes (created on first run)
@@ -23,6 +26,7 @@ from itertools import combinations
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import MIN_GROUP, Data, download_refreshes, iso, load, load_salt, pairs  # noqa: E402
+from window import split_window_arg  # noqa: E402  (common puts analysis/ on the path)
 
 SEED = 51
 
@@ -328,21 +332,25 @@ def read_verdicts(path: str) -> dict[tuple[str, str], tuple[str, str]]:
 MIN_POLLS = 2  # every hypothesis works on intervals between polls
 
 
-
-
 def main(argv: list[str]) -> int:
+    try:
+        argv, window = split_window_arg(argv)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     polls = argv[1] if len(argv) > 1 else "data/polls"
     outdir = argv[2] if len(argv) > 2 else "data/hunt"
-    data = load(polls, load_salt(os.path.join(outdir, "salt")))
+    data = load(polls, load_salt(os.path.join(outdir, "salt")), window)
     if len(data.polls) < MIN_POLLS:
-        print(f"need at least {MIN_POLLS} snapshots, found {len(data.polls)} in {polls}", file=sys.stderr)
+        print(f"need at least {MIN_POLLS} snapshots, found {len(data.polls)} in {polls} "
+              f"within window {window.name!r}", file=sys.stderr)
         return 2
     results, flags = {}, []
     for name, fn in (("H1", h1), ("H2", h2), ("H3", h3), ("H4", h4)):
         res, fl = fn(data)
         results[name] = res
         flags += fl
-    results["data"] = {"polls": len(data.polls), "first": iso(data.polls[0]), "last": iso(data.polls[-1]),
+    results["data"] = {"window": window.name, "polls": len(data.polls), "first": iso(data.polls[0]), "last": iso(data.polls[-1]),
                        "distinct_repos": len(data.repos), "api_calls": 0}
     with open(os.path.join(outdir, "flags.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)

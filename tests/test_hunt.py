@@ -18,6 +18,9 @@ sys.path.insert(0, str(ROOT / "analysis" / "hunt"))
 
 import common  # noqa: E402
 import hunt  # noqa: E402
+import window  # noqa: E402  (analysis/, put on the path by common)
+
+ALL = window.WINDOWS["all"]
 
 
 def row(repo, t, likes=0, downloads=0, rank=None, newest=False, created="2026-12-04 10:00:00.000"):
@@ -40,7 +43,7 @@ class HuntTests(unittest.TestCase):
                     row("org/m", "2026-12-05 10:00:00", likes=3, newest=True),
                     row("org/m", "2026-12-05 11:00:00", likes=9, rank=2)]
             Path(d, "snapshots-1.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-            data = common.load(d, b"salt")
+            data = common.load(d, b"salt", ALL)
             self.assertEqual(len(data.repos), 1)
             rp = next(iter(data.repos.values()))
             self.assertNotIn("org", rp.key + rp.author)
@@ -88,10 +91,12 @@ def write_polls(folder, npolls=3, flagged_downloads=0):
         (folder / f"snapshots-{h}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
-def run_hunt(polls, out):
+def run_hunt(polls, out, window="all"):
+    """window=None runs with the default window, as `hunt.py data/polls data/hunt` does."""
     stdout, stderr = io.StringIO(), io.StringIO()
+    extra = [] if window is None else ["--window", window]
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-        code = hunt.main(["hunt.py", str(polls), str(out)])
+        code = hunt.main(["hunt.py", str(polls), str(out)] + extra)
     return code, stdout.getvalue(), stderr.getvalue()
 
 
@@ -101,7 +106,7 @@ def review_rows(out):
 
 
 class HuntMainTests(unittest.TestCase):
-    """End to end on synthetic snapshots (AUDIT findings 5, 6, 8, 12)."""
+    """End to end on synthetic snapshots (AUDIT findings 5, 6, 8, 12; the study window)."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -167,6 +172,50 @@ class HuntMainTests(unittest.TestCase):
         write_polls(self.polls, npolls=2)
         self.assertEqual(run_hunt(self.polls, self.out)[0], 0)
 
+    def add_later_calls(self):
+        """What E53 did to data/polls: a list poll 9 h after the pilot, in which the H1 flag
+        has gained downloads, then a detail file (rows in no list), in the same folder."""
+        later = [row(f"synthetic-org/widget-{n:02d}", "2026-12-06 15:59:23", likes=5, downloads=300,
+                     rank=n + 1, created="2026-11-01 00:00:00.000") for n in range(11)]
+        later.append(row("synthetic-org/widget-flag", "2026-12-06 15:59:23", likes=60, downloads=500,
+                         rank=12, created="2026-11-01 00:00:00.000"))
+        (self.polls / "snapshots-20261206T155923Z.jsonl").write_text("".join(json.dumps(r) + "\n" for r in later))
+        detail = [row("synthetic-org/widget-flag", "2026-12-06 15:59:25", likes=60, downloads=500)]
+        (self.polls / "snapshots-20261206T155925Z.jsonl").write_text(json.dumps(detail[0]) + "\n")
+
+    def test_default_window_ignores_later_calls_in_the_folder(self):
+        # The synthetic polls fall inside the pilot window; the later files do not.
+        code, stdout, _ = run_hunt(self.polls, self.out, window=None)
+        self.assertEqual(code, 0)
+        rows = review_rows(self.out)
+        rows[0][5] = "no"
+        with open(self.out / "review-list.csv", "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([hunt.REVIEW_HEADER] + rows)
+        self.add_later_calls()
+        code, stdout2, stderr = run_hunt(self.polls, self.out, window=None)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("skipped 2 snapshot file(s)", stderr)
+        res = json.loads(stdout2)
+        self.assertEqual(res["data"]["polls"], 3)
+        self.assertEqual(res["flags_by_hypothesis"], json.loads(stdout)["flags_by_hypothesis"])
+        self.assertEqual(review_rows(self.out)[0][5], "no")
+
+    def test_a_detail_file_in_the_window_is_refused(self):
+        self.add_later_calls()
+        with self.assertRaises(SystemExit) as cm:
+            run_hunt(self.polls, self.out, window="all")
+        self.assertIn("detail file", str(cm.exception.code))
+        self.assertFalse((self.out / "review-list.csv").exists())
+
+    def test_explicit_window_bounds(self):
+        self.add_later_calls()
+        code, stdout, _ = run_hunt(self.polls, self.out, window="2026-12-05T00:00Z..2026-12-05T01:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["data"]["polls"], 2)
+        code, _, stderr = run_hunt(self.polls, self.out, window="last-week")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown window", stderr)
+
     def test_h3_does_not_depend_on_the_salt(self):
         # Random like jumps, so the null distribution depends on the row order.
         rng = random.Random(7)
@@ -181,7 +230,7 @@ class HuntMainTests(unittest.TestCase):
             (polls / f"snapshots-{h}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
         def h3_out(salt):
-            out = hunt.h3(common.load(str(polls), salt), m=2, draws=30)[0]
+            out = hunt.h3(common.load(str(polls), salt, ALL), m=2, draws=30)[0]
             return json.dumps(out, sort_keys=True)
         outs = {h3_out(s) for s in (b"a", b"b", b"c", b"d", b"e", b"f")}
         self.assertEqual(len(outs), 1)

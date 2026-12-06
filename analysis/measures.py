@@ -1,16 +1,21 @@
 """M1–M5 in pure Python (standard library only), with the same semantics as measures.sql.
 
-Usage: python3 measures.py <snapshots folder>  → one JSON line {"m","k","v"} per value, on stdout.
+Usage: python3 measures.py <snapshots folder> [--window pilot|all|START..END]
+  → one JSON line {"m","k","v"} per value, on stdout.
+Reads only the list polls inside the study window (window.py), by default the 24 pilot
+polls. measures.sql has no window: it reads every *.jsonl in the folder it runs from.
 Aggregates only: no repo_id or author is printed.
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # bench.sh runs it with -I
+from window import Window, read, split_window_arg  # noqa: E402
 
 FLOOR = datetime(2022, 3, 2, 23, 29, 4, tzinfo=timezone.utc).timestamp()
 
@@ -32,18 +37,15 @@ def age_bucket(hours: float) -> str:
     return "0-2d" if hours < 48 else "2-7d" if hours < 168 else "7-30d" if hours < 720 else "30d+"
 
 
-def load(folder: str) -> list[dict]:
+def load(folder: str, window: Window) -> list[dict]:
     rows = []
-    for path in sorted(glob.glob(os.path.join(folder, "*.jsonl"))):
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                r = json.loads(line)
-                r["t"] = int(ts(r["polled_at"]))
-                c = ts(r["created_at"])
-                r["c"] = c
-                r["c_s"] = int(c // 1)  # dateDiff('second') : secondes franchies
-                r["pipeline_tag"] = r.get("pipeline_tag") or ""
-                rows.append(r)
+    for r in read(folder, window, pattern="*.jsonl"):  # same glob as measures.sql
+        r["t"] = int(ts(r["polled_at"]))
+        c = ts(r["created_at"])
+        r["c"] = c
+        r["c_s"] = int(c // 1)  # dateDiff('second') : secondes franchies
+        r["pipeline_tag"] = r.get("pipeline_tag") or ""
+        rows.append(r)
     return rows
 
 
@@ -173,11 +175,17 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
 
 
 def main() -> None:
-    rows = load(sys.argv[1])
+    try:
+        args, window = split_window_arg(sys.argv[1:])
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if len(args) != 1:
+        sys.exit("usage: measures.py <snapshots folder> [--window pilot|all|START..END]")
+    rows = load(args[0], window)
     polls = len({r["t"] for r in rows})
     if polls < 2:
         # M1, M2 and M5 compare consecutive polls; one snapshot has no interval.
-        sys.exit(f"need at least 2 snapshots, found {polls} in {sys.argv[1]}")
+        sys.exit(f"need at least 2 snapshots, found {polls} in {args[0]} within window {window.name!r}")
     for m, k, v in sorted(measures(rows)):
         print(json.dumps({"m": m, "k": k, "v": round(float(v), 4)}))
 

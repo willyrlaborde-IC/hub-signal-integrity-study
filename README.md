@@ -79,6 +79,18 @@ The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E
 5. A list page shorter than `--limit` prints a warning, and says so when the `Link` header names a next page. The poller does not follow it.
 6. `collector/load_clickhouse.sh data/polls` loads the snapshot files into `hub.snapshots`. It reads `CLICKHOUSE_PASSWORD` from the environment and never puts it on the command line.
 
+## Study window
+
+The output folder is the collector's call ledger: the budget, the lock and the `STOP-429` latch all count per folder, so every run goes into the same `data/polls`, later calls included. The E53 enrichment added a 200-row list poll 9 h after the pilot and a 12-row detail file there. The analyses used to read every snapshot file in the folder, so those two files changed the hunt's results: 15 of the 58 reviewed rows of the E51 review list were no longer flagged, and the hunt refused to rewrite the list.
+
+The fault was in the analyses, not the folder: they took "the files in the folder" as the study window. A folder is a budget unit, and moving later calls to another folder would have split the ledger. The window is now a parameter of the study, versioned in [`analysis/window.py`](analysis/window.py):
+
+- `analysis/measures.py` and `analysis/hunt/hunt.py` read only the polls inside a window. The default is `pilot`, the 24 polls from 2026-12-04 19:35:22Z to 2026-12-06 06:46:48Z. `--window all` reads the whole folder, and `--window START..END` (UTC, either side may be left empty) sets other bounds. Files outside the window are skipped, and the count goes to stderr.
+- A file inside the window whose rows are all outside both lists (trending and newest) is a detail file, made of per-repo calls. The run refuses it rather than mixing it with the list polls. A file that crosses a window bound is refused too.
+- `analysis/measures.sql` has no window and reads every `*.jsonl` in the folder it runs from. Run it, and `analysis/bench.sh`, on a folder that holds only one window's polls.
+
+A later study period gets its own entry in `WINDOWS`.
+
 The first live poll should be one manual run, checked by hand, because no logged call has sent the 9-key model expand set or `limit=100`. A schedule every 6 hours for 72 hours and a ClickHouse container are not scripted here.
 
 ## Licence
