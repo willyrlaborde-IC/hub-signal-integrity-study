@@ -25,14 +25,18 @@ remainder, and on HTTP 429 back off and stop without writing a partial file.
 Every response is saved as it arrives, with its status and headers, under
 <out>/raw-<stamp>/. That log is also the call ledger: a run that would take
 the folder past CALL_BUDGET calls is refused, and after a 429 the file
-<out>/STOP-429 refuses every later run until a person removes it.
+<out>/STOP-429 refuses every later run until a person removes it. The latch
+is checked before the budget. A live run holds an exclusive lock on <out>, so
+a second run into the same folder exits 6 instead of sharing the budget.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -54,6 +58,7 @@ MAX_BODY = 2_000_000
 DEFAULT_LIMIT = 100
 CALL_BUDGET = 98  # 24 in HANDOFF section 5; 48 by the maintainer (E49); 62 for the E51 enrichment (E53); 98 for block C (E61)
 STOP_FILE = "STOP-429"
+LOCK_FILE = ".poll.lock"
 USER_AGENT_PRODUCT = "hub-signal-integrity-study/0.1"
 
 SNAPSHOT_COLUMNS: tuple[str, ...] = (
@@ -150,6 +155,9 @@ class HttpResponse:
     status: int
     header_items: tuple[tuple[str, str], ...]
     body: bytes
+    # Set when the status and headers arrived but the body could not be read.
+    # The status still decides what happens next (a 429 must still latch).
+    body_error: str | None = None
 
     def header(self, name: str) -> str | None:
         want = name.lower()
@@ -365,6 +373,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise UrlRefused(f"refusing redirect {code} to {newurl}")
 
 
+def default_opener() -> UrlOpener:
+    """The opener of live runs: refuses every redirect (tests/test_poll.py pins it)."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
 def _read_limited(stream: object) -> bytes:
     read = getattr(stream, "read", None)
     if not callable(read):
@@ -420,12 +433,19 @@ def http_get(
     if request.get_method() != "GET":
         raise UrlRefused(url)
     if opener is None:
-        opener = urllib.request.build_opener(_NoRedirect)
+        opener = default_opener()
     try:
         response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         try:
-            return HttpResponse(status=exc.code, header_items=_header_items(exc.headers), body=_read_limited(exc))
+            header_items = _header_items(exc.headers)
+            try:
+                body = _read_limited(exc)
+            except (TimeoutError, OSError, ValueError, http.client.HTTPException) as body_exc:
+                # The status is already known. A body that times out or is too
+                # large must not turn a 429 into a generic failure.
+                return HttpResponse(status=exc.code, header_items=header_items, body=b"", body_error=str(body_exc))
+            return HttpResponse(status=exc.code, header_items=header_items, body=body)
         finally:
             exc.close()
     try:
@@ -456,10 +476,16 @@ def parse_retry_after(value: str | None) -> int | None:
     return int(text)
 
 
+def valid_min_interval(value: float) -> bool:
+    # Written as a positive test: every comparison with NaN is false, so
+    # `value < MIN_INTERVAL_S` would let NaN through and remove the pause.
+    return math.isfinite(value) and value >= MIN_INTERVAL_S
+
+
 class Pacer:
     def __init__(self, min_interval_s: float, sleep: Sleeper, monotonic: Callable[[], float]) -> None:
-        if min_interval_s < MIN_INTERVAL_S:
-            raise ValueError(f"min interval must be at least {MIN_INTERVAL_S} seconds")
+        if not valid_min_interval(min_interval_s):
+            raise ValueError(f"min interval must be a finite number of at least {MIN_INTERVAL_S} seconds")
         self.min_interval_s = min_interval_s
         self._sleep = sleep
         self._monotonic = monotonic
@@ -839,6 +865,7 @@ class RawLog:
                 "headers": [list(pair) for pair in response.header_items],
                 "bytes": len(response.body),
                 "body": name,
+                **({"body_error": response.body_error} if response.body_error is not None else {}),
             }
         )
 
@@ -898,18 +925,62 @@ def run(
     enrich: bool = False,
 ) -> int:
     urls = [build_url(target, limit, enrich=enrich) for target in targets]
-    used = calls_used(out_dir)
-    if used + len(urls) > call_budget:
-        print(f"refusing to run: call budget {call_budget}, {used} used, this poll needs {len(urls)}", file=sys.stderr)
-        return 4
     if dry_run:
+        used = calls_used(out_dir)
+        if used + len(urls) > call_budget:
+            print(f"refusing to run: call budget {call_budget}, {used} used, this poll needs {len(urls)}", file=sys.stderr)
+            return 4
         for url in urls:
             print(f"GET {url}", file=stdout)
         return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # One live run per folder. The ledger is read once below, so a second run
+    # that read it at the same time could pass the budget check too (E46).
+    with (out_dir / LOCK_FILE).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"refusing to run: another poll is running into {out_dir}", file=sys.stderr)
+            return 6
+        return _run_locked(
+            targets,
+            urls,
+            user_agent=user_agent,
+            out_dir=out_dir,
+            limit=limit,
+            min_interval_s=min_interval_s,
+            fetch=fetch,
+            sleep=sleep,
+            monotonic=monotonic,
+            clock=clock,
+            call_budget=call_budget,
+        )
+
+
+def _run_locked(
+    targets: Sequence[Target],
+    urls: Sequence[str],
+    *,
+    user_agent: str,
+    out_dir: Path,
+    limit: int,
+    min_interval_s: float,
+    fetch: Fetch,
+    sleep: Sleeper,
+    monotonic: Callable[[], float],
+    clock: Callable[[], datetime],
+    call_budget: int,
+) -> int:
+    # The 429 latch comes first: when a 429 used the last call of the budget,
+    # the person must still see the request to review it (README step 4).
     stop = out_dir / STOP_FILE
     if stop.exists():
         print(f"refusing to run: an earlier poll got HTTP 429; review and remove {stop}", file=sys.stderr)
         return 3
+    used = calls_used(out_dir)
+    if used + len(urls) > call_budget:
+        print(f"refusing to run: call budget {call_budget}, {used} used, this poll needs {len(urls)}", file=sys.stderr)
+        return 4
     moment = clock()
     polled_at = format_polled_at(moment)
     try:
@@ -997,8 +1068,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         die(2, str(exc))
     if args.limit < 1 or args.limit > DEFAULT_LIMIT:
         die(2, "--limit must be from 1 to 100")
-    if args.min_interval < MIN_INTERVAL_S:
-        die(2, f"--min-interval must be at least {MIN_INTERVAL_S} seconds")
+    if not valid_min_interval(args.min_interval):
+        die(2, f"--min-interval must be a finite number of at least {MIN_INTERVAL_S} seconds")
     try:
         targets = load_targets(args.targets)
     except (OSError, ValueError) as exc:

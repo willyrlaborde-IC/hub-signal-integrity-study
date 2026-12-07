@@ -184,7 +184,12 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
 def main() -> None:
     args = [a for a in sys.argv[1:] if a != "--all"]
     until = None if "--all" in sys.argv[1:] else PILOT_LAST_POLL
-    for m, k, v in sorted(measures(load(args[0], until))):
+    rows = load(args[0], until)
+    polls = len({r["t"] for r in rows})
+    if polls < 2:
+        # M1, M2 and M5 compare consecutive polls; one snapshot has no interval.
+        sys.exit(f"need at least 2 snapshots, found {polls} in {args[0]}")
+    for m, k, v in sorted(measures(rows)):
         print(json.dumps({"m": m, "k": k, "v": round(float(v), 4)}))
 
 

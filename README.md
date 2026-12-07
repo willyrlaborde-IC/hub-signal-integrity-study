@@ -18,7 +18,7 @@ The one named public case in the report is `Open-OSS/privacy-filter`, cited from
 
 ## Status
 
-Pilot pending. No poller has run. The feasibility decision in [REPORT.md](REPORT.md) is go, with the narrower scope above. A pilot still needs an approved contact address in the User-Agent. That approval is a manual gate. The code checks only that the contact looks like an email address, so a placeholder such as `you@example.com` passes.
+The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E45 to E49). The feasibility decision in [REPORT.md](REPORT.md) is go, with the narrower scope above. Every live run needs an approved contact address in the User-Agent. That approval is a manual gate. The code checks only that the contact looks like an email address, so a placeholder such as `you@example.com` passes.
 
 [EVIDENCE.md](EVIDENCE.md) is the log behind the report. [REVIEW.md](REVIEW.md) records an independent check and how each finding was closed.
 
@@ -60,6 +60,10 @@ Without `CLICKHOUSE_BIN` or a `clickhouse` on `PATH`, those tests skip. E38 reco
 
 The code uses `typing.assert_never`, so it needs Python 3.11 or later. E43 ran the suite on Python 3.11.18, where it passed, and on 3.10.22, where it failed to import. CI uses Python 3.12. E40 ran on Python 3.13.5.
 
+## Prose lint
+
+[`.github/workflows/prose.yml`](.github/workflows/prose.yml) runs `tools/unslop_lint.py` on every pull request that changes a Markdown file. The script checks the lines the pull request adds against the rules of the pstack `unslop` skill that a regular expression can decide: AI vocabulary, dashes used as punctuation, curly quotes, emoji, filler and a few stock phrases. It prints each match with its file, line and rule number, and fails the job if there is one. Text in backticks and in code blocks is not checked. Lines that were already there are not checked either, so `EVIDENCE.md` stays append-only. Run it locally with `python3 tools/unslop_lint.py --diff main` or on whole files with `python3 tools/unslop_lint.py README.md`.
+
 ## Local CI
 
 When GitHub Actions cannot run, `tools/ci-local.sh` runs the jobs of both workflows on a machine with Docker and the same pins: `python:3.12-slim` for the collector job, and for the SQL job the digest-pinned `clickhouse-server` image plus the release tarball checked against `CLICKHOUSE_TGZ_SHA256`. It prints pass or fail and a log path per job, and exits non-zero if a job failed. `POST_STATUS=1` also sets a `local-ci/<job>` commit status through `gh`, when the token allows it. It runs both jobs regardless of the path filters. E42 records a run.
@@ -70,8 +74,8 @@ The pilot ran from 4 to 6 Dec 2026: 24 polls, 48 calls, all HTTP 200 (EVIDENCE E
 
 1. `python3 -m collector.poll --targets collector/targets.example --user-agent-contact you@example.com --dry-run` prints the planned GET requests and calls nothing, so a placeholder address is enough here.
 2. The same command with `--out data/polls` instead of `--dry-run`, and the approved address instead of the placeholder, runs one poll. It writes `data/polls/snapshots-<stamp>.jsonl` and keeps every response, with its status and headers, under `data/polls/raw-<stamp>/`. `data/` is git-ignored.
-3. The raw logs are the call ledger. A run that would take the folder past `CALL_BUDGET` calls is refused with exit 4. The [HANDOFF](HANDOFF.md) section 5 cap was 24; the maintainer raised it once to 48 for an overnight extension of the pilot (E49). The count is per output folder. A new `--out` folder, or a deleted `raw-*` folder, starts the count again, so keep one folder for the whole pilot.
-4. After an HTTP 429 the poller writes `data/polls/STOP-429` and exits 5. Every later run into the same folder exits 3 until a person reviews and removes that file. A run into another folder does not see it.
+3. The raw logs are the call ledger. A run that would take the folder past `CALL_BUDGET` calls is refused with exit 4. The [HANDOFF](HANDOFF.md) section 5 cap was 24; the maintainer raised it once to 48 for an overnight extension of the pilot (E49). The count is per output folder. A live run locks the folder, so a second run started while the first is still running exits 6 instead of sharing the budget. A new `--out` folder, or a deleted `raw-*` folder, starts the count again, so keep one folder for the whole pilot.
+4. After an HTTP 429 the poller writes `data/polls/STOP-429` and exits 5. Every later run into the same folder exits 3 until a person reviews and removes that file, even when that 429 used the last call of the budget. A 429 whose body cannot be read still writes the latch. A run into another folder does not see it.
 5. A list page shorter than `--limit` prints a warning, and says so when the `Link` header names a next page. The poller does not follow it.
 6. `collector/load_clickhouse.sh data/polls` loads the snapshot files into `hub.snapshots`. It reads `CLICKHOUSE_PASSWORD` from the environment and never puts it on the command line.
 

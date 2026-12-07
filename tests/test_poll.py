@@ -10,7 +10,9 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+import urllib.response
 from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path
@@ -28,12 +30,17 @@ from collector.poll import (  # noqa: E402
     MODEL_ENRICH_LIST_EXPAND,
     MODEL_EXPAND,
     SNAPSHOT_COLUMNS,
+    LOCK_FILE,
+    STOP_FILE,
     HttpResponse,
+    Pacer,
     WINDOW_S,
     UrlRefused,
     _NoRedirect,
     assert_metadata_url,
     build_url,
+    calls_used,
+    default_opener,
     http_get,
     load_targets,
     main,
@@ -41,6 +48,7 @@ from collector.poll import (  # noqa: E402
     run,
     user_agent_for,
 )
+import collector.poll as poll_module  # noqa: E402
 
 CONTACT = "ci-contact@example.com"
 FIXED = datetime(2026, 11, 27, 6, 34, 0, tzinfo=timezone.utc)
@@ -1013,6 +1021,148 @@ class EnrichTests(unittest.TestCase):
         kept = json.loads((self.out / "polls" / "raw-20261127T063400Z" / str(entry["body"])).read_bytes())
         self.assertEqual(kept["gated"], "manual")
         self.assertEqual(len(kept["siblings"]), 2)
+
+
+class _FakeHub(urllib.request.BaseHandler):
+    """Serves https:// inside the real opener stack, ahead of urllib's network handler.
+
+    An /api/ URL answers 302 to a repo file; anything else answers 200 with file bytes."""
+
+    handler_order = 100
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    def https_open(self, request: urllib.request.Request) -> object:
+        path = urllib.parse.urlsplit(request.full_url).path
+        self.paths.append(path)
+        headers = Message()
+        if path.startswith("/api/"):
+            headers["Location"] = "https://huggingface.co/synthetic-org/widget-0001/resolve/main/model.safetensors"
+            response = urllib.response.addinfourl(io.BytesIO(b""), headers, request.full_url, 302)
+            response.msg = "Found"
+        else:
+            response = urllib.response.addinfourl(io.BytesIO(b"FILE BYTES"), headers, request.full_url, 200)
+            response.msg = "OK"
+        return response
+
+
+class LiveOpenerTests(unittest.TestCase):
+    """The opener used by live runs. Every other test injects its own, so these pin the real one."""
+
+    LIST_URL = "https://huggingface.co/api/models?sort=trendingScore&direction=-1&limit=1"
+
+    def test_default_opener_refuses_a_redirect_and_fetches_nothing_after_it(self) -> None:
+        hub = _FakeHub()
+        opener = default_opener()
+        opener.add_handler(hub)
+        with self.assertRaises(UrlRefused):
+            opener.open(urllib.request.Request(self.LIST_URL), timeout=5)
+        self.assertEqual(hub.paths, ["/api/models"])
+
+    def test_http_get_without_an_opener_uses_the_redirect_refusing_one(self) -> None:
+        hub = _FakeHub()
+
+        def opener_with_hub() -> object:
+            opener = default_opener()
+            opener.add_handler(hub)
+            return opener
+
+        with patch.object(poll_module, "default_opener", opener_with_hub):
+            with self.assertRaises(UrlRefused):
+                http_get(self.LIST_URL, user_agent_for(CONTACT))
+        self.assertEqual(hub.paths, ["/api/models"])
+
+    def test_requests_are_anonymous(self) -> None:
+        transport = FakeTransport([reply([])])
+        http_get(self.LIST_URL, user_agent_for(CONTACT), opener=transport)
+        (request,) = transport.requests
+        names = {name.lower() for name, _value in request.header_items()}
+        self.assertEqual(names, {"accept", "user-agent"})
+
+
+class RunGuardTests(unittest.TestCase):
+    """Fixes from the 6 Dec 2026 audit (AUDIT findings 3, 4, 5, 7, 10)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self._tmp.name) / "polls"
+        self.targets = Path(self._tmp.name) / "targets.txt"
+        self.targets.write_text("models:trending\n", encoding="utf-8")
+        self.stderr = io.StringIO()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def poll(self, transport: FakeTransport, budget: int = 24, second: int = 0) -> int:
+        with patch("sys.stderr", self.stderr):
+            return run(
+                load_targets(self.targets),
+                user_agent=user_agent_for(CONTACT),
+                out_dir=self.out,
+                dry_run=False,
+                limit=100,
+                min_interval_s=1.0,
+                fetch=lambda url, agent: http_get(url, agent, opener=transport),
+                sleep=lambda _s: None,
+                monotonic=lambda: 0.0,
+                clock=lambda: datetime(2026, 12, 6, 0, 0, second, tzinfo=timezone.utc),
+                stdout=io.StringIO(),
+                call_budget=budget,
+            )
+
+    def _unreadable_429(self, failure: BaseException | None) -> urllib.error.HTTPError:
+        class Body(io.BytesIO):
+            def read(self, size: int = -1) -> bytes:
+                if failure is not None:
+                    raise failure
+                return b"x" * (poll_module.MAX_BODY + 1)
+
+        headers = Message()
+        headers["Retry-After"] = "0"
+        return urllib.error.HTTPError(self.__class__.__name__, 429, "Too Many Requests", headers, Body())
+
+    def test_a_429_whose_body_cannot_be_read_still_latches(self) -> None:
+        for label, failure in (("timeout", TimeoutError("read timed out")), ("oversize", None)):
+            with self.subTest(label):
+                if self.out.exists():
+                    for path in sorted(self.out.rglob("*"), reverse=True):
+                        path.unlink() if path.is_file() else path.rmdir()
+                transport = FakeTransport([self._unreadable_429(failure)])
+                self.assertEqual(self.poll(transport), 5)
+                self.assertTrue((self.out / STOP_FILE).exists())
+                self.assertEqual(self.poll(FakeTransport([]), second=1), 3)
+                (entry,) = [json.loads(line) for line in next(self.out.glob("raw-*/index.jsonl")).read_text().splitlines()]
+                self.assertEqual(entry["status"], 429)
+                self.assertIn("body_error", entry)
+
+    def test_latch_wins_over_an_exhausted_budget(self) -> None:
+        self.assertEqual(self.poll(FakeTransport([too_many({"Retry-After": "0"})]), budget=1), 5)
+        self.assertEqual(self.poll(FakeTransport([]), budget=1, second=1), 3)
+
+    def test_a_failed_call_counts_toward_the_budget(self) -> None:
+        self.assertEqual(self.poll(FakeTransport([OSError("connection reset")])), 1)
+        self.assertEqual(calls_used(self.out), 1)
+        self.assertEqual(self.poll(FakeTransport([]), budget=1, second=1), 4)
+
+    def test_a_second_run_into_a_locked_folder_is_refused(self) -> None:
+        import fcntl
+
+        self.out.mkdir(parents=True)
+        with (self.out / LOCK_FILE).open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.poll(FakeTransport([])), 6)
+        self.assertEqual(calls_used(self.out), 0)
+
+    def test_non_finite_intervals_are_refused(self) -> None:
+        for value in ("nan", "inf", "-inf", "0.5"):
+            with self.subTest(value):
+                with self.assertRaises(ValueError):
+                    Pacer(float(value), sleep=lambda _s: None, monotonic=lambda: 0.0)
+                with patch("sys.stderr", self.stderr), self.assertRaises(SystemExit) as caught:
+                    main(["--targets", str(self.targets), "--user-agent-contact", CONTACT,
+                          "--out", str(self.out), "--min-interval", value])
+                self.assertEqual(caught.exception.code, 2)
 
 
 if __name__ == "__main__":

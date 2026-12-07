@@ -49,7 +49,7 @@ def hasher(salt: bytes):
 class Obs:
     t: float
     likes: int
-    downloads: int
+    downloads: int | None  # None when the API gave no count (the collector accepts that row)
     score: float
     rank: int | None
     in_newest: bool
@@ -138,6 +138,8 @@ def download_refreshes(data: Data, share: float = 0.5) -> list[float]:
     """Interval end times where downloads changed in at least `share` of pairs (batch refreshes)."""
     moved: dict[int, list[int]] = defaultdict(lambda: [0, 0])
     for _rp, i, a, b in pairs(data):
+        if a.downloads is None or b.downloads is None:
+            continue  # unknown count: neither a move nor a non-move
         moved[i][1] += 1
         moved[i][0] += a.downloads != b.downloads
     return [data.polls[i + 1] for i, (m, n) in sorted(moved.items()) if n >= MIN_GROUP and m / n >= share]
