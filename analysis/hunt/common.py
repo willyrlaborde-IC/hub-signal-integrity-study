@@ -16,6 +16,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 MIN_GROUP = 10  # published counts and shares only on groups of at least 10 repos
+# Last poll of the pilot (E46-E49). Later polls in the same folder (the E54-E55 enrichment)
+# are skipped by default (E56). Same value in analysis/measures.py and measures.sql.
+PILOT_LAST_POLL = "2026-12-06 06:46:48"
 
 
 def ts(s: str) -> float:
@@ -77,7 +80,9 @@ class Data:
     names: dict[str, str]  # hashed key -> real repo_id, for the local review list only
 
 
-def load(folder: str, salt: bytes) -> Data:
+def load(folder: str, salt: bytes, until: str | None = PILOT_LAST_POLL) -> Data:
+    """Snapshots polled at or before `until` (None: no bound), with names hashed."""
+    bound = None if until is None else ts(until)
     h = hasher(salt)
     repos: dict[str, Repo] = {}
     names: dict[str, str] = {}
@@ -87,9 +92,11 @@ def load(folder: str, salt: bytes) -> Data:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 r = json.loads(line)
+                t = ts(r["polled_at"])
+                if bound is not None and t > bound:
+                    continue
                 key = h(r["repo_type"] + "/" + r["repo_id"])
                 names[key] = r["repo_id"]
-                t = ts(r["polled_at"])
                 polls.add(t)
                 if key not in repos:
                     repos[key] = Repo(

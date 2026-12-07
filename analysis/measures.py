@@ -1,7 +1,10 @@
 """M1–M5 in pure Python (standard library only), with the same semantics as measures.sql.
 
-Usage: python3 measures.py <snapshots folder>  → one JSON line {"m","k","v"} per value, on stdout.
+Usage: python3 measures.py <snapshots folder> [--all]  → one JSON line {"m","k","v"} per value, on stdout.
 Aggregates only: no repo_id or author is printed.
+
+By default only the 24 pilot polls are read (polled_at up to PILOT_LAST_POLL, E56): the later
+enrichment polls of E54-E55 sit in the same folder and would change M1-M5. --all reads every row.
 """
 from __future__ import annotations
 
@@ -13,6 +16,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 FLOOR = datetime(2022, 3, 2, 23, 29, 4, tzinfo=timezone.utc).timestamp()
+# Last poll of the pilot (E46-E49). Same value in measures.sql and analysis/hunt/common.py.
+PILOT_LAST_POLL = "2026-12-06 06:46:48"
 
 
 def ts(s: str) -> float:
@@ -32,13 +37,17 @@ def age_bucket(hours: float) -> str:
     return "0-2d" if hours < 48 else "2-7d" if hours < 168 else "7-30d" if hours < 720 else "30d+"
 
 
-def load(folder: str) -> list[dict]:
+def load(folder: str, until: str | None = PILOT_LAST_POLL) -> list[dict]:
+    """Rows of every *.jsonl in folder, polled at or before `until` (None: no bound)."""
+    bound = None if until is None else ts(until)
     rows = []
     for path in sorted(glob.glob(os.path.join(folder, "*.jsonl"))):
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 r = json.loads(line)
                 r["t"] = int(ts(r["polled_at"]))
+                if bound is not None and r["t"] > bound:
+                    continue
                 c = ts(r["created_at"])
                 r["c"] = c
                 r["c_s"] = int(c // 1)  # dateDiff('second') : secondes franchies
@@ -173,11 +182,13 @@ def measures(rows: list[dict]) -> list[tuple[str, str, float]]:
 
 
 def main() -> None:
-    rows = load(sys.argv[1])
+    args = [a for a in sys.argv[1:] if a != "--all"]
+    until = None if "--all" in sys.argv[1:] else PILOT_LAST_POLL
+    rows = load(args[0], until)
     polls = len({r["t"] for r in rows})
     if polls < 2:
         # M1, M2 and M5 compare consecutive polls; one snapshot has no interval.
-        sys.exit(f"need at least 2 snapshots, found {polls} in {sys.argv[1]}")
+        sys.exit(f"need at least 2 snapshots, found {polls} in {args[0]}")
     for m, k, v in sorted(measures(rows)):
         print(json.dumps({"m": m, "k": k, "v": round(float(v), 4)}))
 
